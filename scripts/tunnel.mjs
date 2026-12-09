@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 
-const TARGET_URL = "http://localhost:8001";
+const TARGET_URL = "http://localhost:3001";
 const TUNNEL_URL_REGEX = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 
 function copyToClipboard(text) {

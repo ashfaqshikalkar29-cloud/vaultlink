@@ -4,13 +4,9 @@
   "private": true,
   "description": "VaultLink v0.1 — Monetized link shortener and instant UPI paywall powered by AvighnaLink Connect.",
   "scripts": {
-    "dev:web": "next dev -p 3001",
-    "dev:api": "tsx watch server/index.ts",
-    "dev": "concurrently -n WEB,API -c cyan,green \"npm run dev:web\" \"npm run dev:api\"",
+    "dev": "next dev -p 3001",
     "build": "next build",
-    "start:web": "next start -p 3001",
-    "start:api": "tsx server/index.ts",
-    "start": "concurrently -n WEB,API -c cyan,green \"npm run start:web\" \"npm run start:api\"",
+    "start": "next start -p 3001",
     "lint": "next lint",
     "env:sync": "node scripts/bootstrap.mjs env:sync",
     "db:migrate": "node scripts/bootstrap.mjs db:migrate",
@@ -18,22 +14,18 @@
     "setup": "npm run env:sync && npm run db:migrate"
   },
   "dependencies": {
-    "@hono/node-server": "^1.19.13",
     "@supabase/supabase-js": "^2.120.0",
-    "hono": "^4.12.12",
     "lucide-react": "^1.88.0",
     "next": "^15.5.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "tsx": "^4.21.0"
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "autoprefixer": "^10.4.21",
-    "concurrently": "^9.2.1",
     "postcss": "^8.5.3",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.8.3"

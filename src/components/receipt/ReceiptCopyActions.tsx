@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { ExternalLink } from "lucide-react";
+import { getConfiguredAppOrigin } from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
 
 interface ReceiptCopyActionsProps {
@@ -17,7 +18,10 @@ export function ReceiptCopyActions({
 
   useEffect(() => {
     if (typeof window !== "undefined") {
-      setReceiptUrl(`${window.location.origin}/r/${orderCode}`);
+      const baseOrigin = (
+        window.location.origin || getConfiguredAppOrigin()
+      ).replace(/\/+$/, "");
+      setReceiptUrl(baseOrigin ? `${baseOrigin}/r/${orderCode}` : `/r/${orderCode}`);
     }
   }, [orderCode]);
 

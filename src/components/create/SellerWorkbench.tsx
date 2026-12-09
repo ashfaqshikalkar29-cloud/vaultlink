@@ -21,6 +21,7 @@ import {
   DEFAULT_PLATFORM_FEE_BPS,
   formatInrFromPaise,
   formatRupeesCompact,
+  getConfiguredAppOrigin,
   validateHttpsTargetUrl,
 } from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
@@ -39,11 +40,15 @@ export function SellerWorkbench() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [createdLink, setCreatedLink] = useState<PublicVaultLink | null>(null);
-  const [origin, setOrigin] = useState("https://vaultlink.in");
+  const [origin, setOrigin] = useState("");
 
   useEffect(() => {
     if (typeof window !== "undefined") {
-      setOrigin(window.location.origin);
+      setOrigin(
+        window.location.origin.replace(/\/+$/, "") ||
+          getConfiguredAppOrigin() ||
+          "https://vaultlink.in"
+      );
     }
   }, []);
 
@@ -138,8 +143,12 @@ export function SellerWorkbench() {
   }
 
   if (createdLink) {
-    const shareUrl = `${origin}/${createdLink.slug}`;
-    const displayShortUrl = `vaultlink.in/${createdLink.slug}`;
+    const resolvedOrigin =
+      origin || getConfiguredAppOrigin() || "https://vaultlink.in";
+    const shareUrl = `${resolvedOrigin}/${createdLink.slug}`;
+    const displayShortUrl = `${resolvedOrigin.replace(/^https?:\/\//i, "")}/${
+      createdLink.slug
+    }`;
     const finalFees = calculateFeeBreakdown(
       createdLink.price_paise,
       createdLink.buyer_fee_enabled,

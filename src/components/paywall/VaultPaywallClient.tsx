@@ -20,7 +20,12 @@ import {
   Unlock,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
-import { calculateFeeBreakdown, formatInrFromPaise, isValidUtr } from "@/lib/pricing";
+import {
+  calculateFeeBreakdown,
+  formatInrFromPaise,
+  getConfiguredAppOrigin,
+  isValidUtr,
+} from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
 import type {
   CheckoutSessionPayload,
@@ -125,7 +130,9 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
   useEffect(() => {
     if (typeof window !== "undefined") {
-      setOrigin(window.location.origin);
+      setOrigin(
+        window.location.origin.replace(/\/+$/, "") || getConfiguredAppOrigin()
+      );
     }
   }, []);
 
@@ -388,8 +395,14 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
   }
 
   const displayPayablePaise = session?.payable_paise ?? fees.totalBuyerPaysPaise;
+  const resolvedOrigin = origin || getConfiguredAppOrigin();
+  const displayHost = resolvedOrigin
+    ? resolvedOrigin.replace(/^https?:\/\//i, "")
+    : "vaultlink.in";
   const receiptFullUrl = unlocked
-    ? `${origin}${unlocked.receipt_path}`
+    ? resolvedOrigin
+      ? `${resolvedOrigin}${unlocked.receipt_path}`
+      : unlocked.receipt_path
     : "";
 
   return (
@@ -422,7 +435,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                     {session?.order_code || "VL-••••••"}
                   </div>
                   <div className="font-mono-tabular text-[11px] text-[#71717A]">
-                    vaultlink.in/{link.slug}
+                    {displayHost}/{link.slug}
                   </div>
                 </div>
               </div>

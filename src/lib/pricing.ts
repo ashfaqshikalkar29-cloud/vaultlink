@@ -94,3 +94,7 @@ export function formatRupeesCompact(paise: number): string {
 export function isValidUtr(utr: string): boolean {
   return /^\d{12}$/.test(utr.trim());
 }
+
+export function getConfiguredAppOrigin(): string {
+  return (process.env.NEXT_PUBLIC_APP_URL || "").trim().replace(/\/+$/, "");
+}

@@ -37,6 +37,9 @@ async function handleUnlock(orderCode: string) {
     total_paid_paise: bundle.order.total_paid_paise,
     paid_at: bundle.order.paid_at,
     receipt_path: `/r/${bundle.order.order_code}`,
+    feedback_rating: bundle.order.feedback_rating ?? null,
+    feedback_reason: bundle.order.feedback_reason ?? null,
+    feedback_submitted_at: bundle.order.feedback_submitted_at ?? null,
   };
 
   return NextResponse.json(payload, {

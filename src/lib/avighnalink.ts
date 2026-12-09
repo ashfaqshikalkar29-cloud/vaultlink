@@ -84,23 +84,25 @@ export function buildUPIIntentURIs(params: {
   pa: string;
   pn: string;
   amPaise: number;
-  orderId: string;
+  orderId?: string;
   note?: string;
 }): UPIIntentResult {
+  const cleanPa = params.pa.trim();
+  const cleanPn = params.pn.trim() || "VaultLink";
   const amountInRupees = (params.amPaise / 100).toFixed(2);
-  const transactionNote = params.note || `VaultLink_${params.orderId}`;
+  const transactionNote =
+    (params.note || `VaultLink ${params.orderId || ""}`).trim() || "VaultLink";
 
-  const searchParams = new URLSearchParams({
-    pa: params.pa.trim(),
-    pn: params.pn.trim(),
-    am: amountInRupees,
-    cu: "INR",
-    tr: params.orderId,
-    mode: "02",
-    tn: transactionNote,
-  });
+  // Build manually: keep raw '@' in `pa`, '%20' via encodeURIComponent, and omit
+  // unsigned `mode=02` / `tr=` params that break personal-VPA Android UPI apps.
+  const queryPart = [
+    `pa=${cleanPa}`,
+    `pn=${encodeURIComponent(cleanPn)}`,
+    `am=${amountInRupees}`,
+    `cu=INR`,
+    `tn=${encodeURIComponent(transactionNote)}`,
+  ].join("&");
 
-  const queryPart = searchParams.toString();
   const standard = `upi://pay?${queryPart}`;
 
   return {
@@ -113,12 +115,40 @@ export function buildUPIIntentURIs(params: {
 }
 
 export function deriveAppIntentURIsFromStandard(
-  standardUri: string
+  standardUri: string,
+  fallback?: { pa?: string; pn?: string; amPaise?: number; note?: string }
 ): UPIIntentResult {
   const trimmed = standardUri.trim();
   const qIndex = trimmed.indexOf("?");
-  const queryPart = qIndex >= 0 ? trimmed.slice(qIndex + 1) : "";
-  if (!queryPart) {
+  const rawQuery = qIndex >= 0 ? trimmed.slice(qIndex + 1) : "";
+
+  const parsedMap = new Map<string, string>();
+  for (const pair of rawQuery.split("&")) {
+    if (!pair) continue;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const k = pair.slice(0, eqIdx).trim().toLowerCase();
+    const rawVal = pair.slice(eqIdx + 1);
+    try {
+      parsedMap.set(k, decodeURIComponent(rawVal.replace(/\+/g, " ")));
+    } catch {
+      parsedMap.set(k, rawVal);
+    }
+  }
+
+  const cleanPa = (parsedMap.get("pa") || fallback?.pa || "").trim();
+  const cleanPn = (parsedMap.get("pn") || fallback?.pn || "VaultLink").trim();
+  const amountStr =
+    typeof fallback?.amPaise === "number" && Number.isFinite(fallback.amPaise)
+      ? (fallback.amPaise / 100).toFixed(2)
+      : (parsedMap.get("am") || "0.00").trim();
+  const cleanTn = (
+    parsedMap.get("tn") ||
+    fallback?.note ||
+    "VaultLink"
+  ).trim();
+
+  if (!cleanPa) {
     return {
       standard: trimmed,
       gpay: trimmed,
@@ -128,12 +158,22 @@ export function deriveAppIntentURIsFromStandard(
     };
   }
 
+  const cleanQuery = [
+    `pa=${cleanPa}`,
+    `pn=${encodeURIComponent(cleanPn)}`,
+    `am=${amountStr}`,
+    `cu=INR`,
+    `tn=${encodeURIComponent(cleanTn)}`,
+  ].join("&");
+
+  const standard = `upi://pay?${cleanQuery}`;
+
   return {
-    standard: trimmed,
-    gpay: `tez://upi/pay?${queryPart}`,
-    phonepe: `phonepe://pay?${queryPart}`,
-    paytm: `paytmmp://pay?${queryPart}`,
-    bhim: trimmed,
+    standard,
+    gpay: `tez://upi/pay?${cleanQuery}`,
+    phonepe: `phonepe://pay?${cleanQuery}`,
+    paytm: `paytmmp://pay?${cleanQuery}`,
+    bhim: standard,
   };
 }
 
@@ -378,7 +418,12 @@ export async function createAvighnaLinkSession(
       order.upi_intent_uri ?? order.upi_uri ?? order.upi_intent ?? null;
     const intentUris =
       typeof rawIntent === "string" && rawIntent.trim().length > 0
-        ? deriveAppIntentURIsFromStandard(rawIntent)
+        ? deriveAppIntentURIsFromStandard(rawIntent, {
+            pa: payeeVpa,
+            pn: payeeName,
+            amPaise: payablePaise,
+            note: `VaultLink_${params.slug}`,
+          })
         : buildUPIIntentURIs({
             pa: payeeVpa,
             pn: payeeName,

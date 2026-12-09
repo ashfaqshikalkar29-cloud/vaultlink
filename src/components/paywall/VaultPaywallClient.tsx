@@ -1,19 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   ExternalLink,
   Globe,
   Loader2,
   Lock,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Terminal,
@@ -27,6 +30,7 @@ import {
   isValidUtr,
 } from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
+import { DeliveryFeedbackCard } from "@/components/feedback/DeliveryFeedbackCard";
 import type {
   CheckoutSessionPayload,
   PublicVaultLink,
@@ -127,6 +131,8 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
   const [simulating, setSimulating] = useState(false);
   const [simulatorEnabled, setSimulatorEnabled] = useState(false);
   const [origin, setOrigin] = useState("");
+  const [qrSaved, setQrSaved] = useState(false);
+  const qrContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -198,6 +204,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
   // Resume stored session on mount or initialize fresh checkout
   useEffect(() => {
+    if (link.is_frozen) return;
     let cancelled = false;
 
     async function boot() {
@@ -248,7 +255,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
     return () => {
       cancelled = true;
     };
-  }, [fetchUnlockPayload, startFreshCheckout, storageKey]);
+  }, [fetchUnlockPayload, link.is_frozen, startFreshCheckout, storageKey]);
 
   // Countdown timer synced to session.expires_at
   useEffect(() => {
@@ -395,6 +402,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
   }
 
   const displayPayablePaise = session?.payable_paise ?? fees.totalBuyerPaysPaise;
+  const exactDecimalAmount = (displayPayablePaise / 100).toFixed(2);
   const resolvedOrigin = origin || getConfiguredAppOrigin();
   const displayHost = resolvedOrigin
     ? resolvedOrigin.replace(/^https?:\/\//i, "")
@@ -404,6 +412,111 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
       ? `${resolvedOrigin}${unlocked.receipt_path}`
       : unlocked.receipt_path
     : "";
+
+  async function handleSaveQrPng() {
+    const svgEl = qrContainerRef.current?.querySelector("svg");
+    if (!svgEl || !session) return;
+
+    const svgData = new XMLSerializer().serializeToString(svgEl);
+    const svgBlob = new Blob([svgData], {
+      type: "image/svg+xml;charset=utf-8",
+    });
+    const svgUrl = URL.createObjectURL(svgBlob);
+
+    try {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("Failed to load QR image"));
+        img.src = svgUrl;
+      });
+
+      const canvas = document.createElement("canvas");
+      canvas.width = 520;
+      canvas.height = 600;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.drawImage(img, 70, 52, 380, 380);
+
+      ctx.fillStyle = "#09090B";
+      ctx.textAlign = "center";
+      ctx.font = "600 24px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(
+        `Pay exact ${formatInrFromPaise(displayPayablePaise)}`,
+        canvas.width / 2,
+        488
+      );
+
+      ctx.fillStyle = "#52525B";
+      ctx.font = "500 18px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(`to ${session.payee_vpa}`, canvas.width / 2, 524);
+
+      const pngUrl = canvas.toDataURL("image/png");
+      const anchor = document.createElement("a");
+      anchor.href = pngUrl;
+      anchor.download = `vaultlink-${link.slug}.png`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+
+      setQrSaved(true);
+      window.setTimeout(() => setQrSaved(false), 2000);
+    } finally {
+      URL.revokeObjectURL(svgUrl);
+    }
+  }
+
+  if (link.is_frozen) {
+    return (
+      <div className="relative mx-auto w-full max-w-[440px]">
+        <div className="vault-card relative overflow-hidden rounded-2xl border-red-500/30 p-6 sm:p-8">
+          <div className="space-y-5">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-4">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-red-500/30 bg-red-500/10 text-red-400">
+                  <ShieldAlert className="h-4 w-4" strokeWidth={1.5} />
+                </span>
+                <span className="font-mono-tabular text-xs text-[#71717A]">
+                  {displayHost}/{link.slug}
+                </span>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-red-500/35 bg-red-500/10 px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium uppercase tracking-wider text-red-400">
+                FROZEN
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <h1 className="font-display text-xl font-semibold tracking-[-0.03em] text-[#FAFAFA]">
+                Vault Frozen
+              </h1>
+              <p className="text-sm text-[#A1A1AA]">{link.title}</p>
+            </div>
+
+            <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-4 text-xs leading-relaxed text-red-200">
+              {link.freeze_reason ||
+                "This vault link has been automatically frozen due to verified buyer safety reports."}
+            </div>
+
+            <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5 text-xs text-[#71717A]">
+              <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span className="font-mono-tabular">{link.destination_domain}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const trustTierClasses =
+    link.trust_score >= 75
+      ? "border-emerald-500/25 bg-emerald-500/10 text-[#10B981]"
+      : link.trust_score >= 45
+      ? "border-amber-500/25 bg-amber-500/10 text-[#F59E0B]"
+      : "border-red-500/30 bg-red-500/10 text-red-400";
 
   return (
     <>
@@ -501,6 +614,33 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                 )}
               </div>
 
+              {/* Compact Trust & Safety Strip */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium ${trustTierClasses}`}
+                >
+                  <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                  Trust {link.trust_score}/100
+                </span>
+
+                {link.url_verified_at && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-white/[0.08] bg-[#18181B] px-2.5 py-0.5 font-mono-tabular text-[11px] text-[#A1A1AA]">
+                    <CheckCircle2
+                      className="h-3 w-3 text-[#10B981]"
+                      strokeWidth={1.5}
+                    />
+                    Live URL Verified
+                  </span>
+                )}
+
+                {link.verified_sales_count > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-white/[0.08] bg-[#18181B] px-2.5 py-0.5 font-mono-tabular text-[11px] text-[#A1A1AA]">
+                    {link.verified_sales_count} Verified{" "}
+                    {link.verified_sales_count === 1 ? "Unlock" : "Unlocks"}
+                  </span>
+                )}
+              </div>
+
               {/* Monospace Price Breakdown */}
               <div className="space-y-2 border-t border-white/[0.08] pt-4 text-xs">
                 <div className="flex items-center justify-between text-[#A1A1AA]">
@@ -559,7 +699,10 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                 <div className="space-y-4">
                   {/* QR Well */}
                   <div className="flex flex-col items-center rounded-xl border border-white/[0.08] bg-[#18181B] p-5">
-                    <div className="rounded-xl bg-[#FAFAFA] p-3">
+                    <div
+                      ref={qrContainerRef}
+                      className="rounded-xl bg-[#FAFAFA] p-3"
+                    >
                       <QRCodeSVG
                         value={session.upi_intent_uri}
                         size={176}
@@ -627,6 +770,45 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                     >
                       Paytm
                     </a>
+                  </div>
+
+                  {/* Mobile Gallery QR & Exact Copy Fallback Controls */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSaveQrPng}
+                      className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-all duration-150 active:scale-[0.98] ${
+                        qrSaved
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                          : "border-white/[0.08] bg-[#18181B] text-[#A1A1AA] hover:border-white/[0.16] hover:text-[#FAFAFA]"
+                      }`}
+                    >
+                      {qrSaved ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+                          <span>Saved</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-3.5 w-3.5 opacity-80" strokeWidth={1.5} />
+                          <span>Save QR</span>
+                        </>
+                      )}
+                    </button>
+                    <CopyButton
+                      value={exactDecimalAmount}
+                      label="Copy Amount"
+                      copiedLabel="Copied!"
+                      variant="compact"
+                      className="w-full"
+                    />
+                    <CopyButton
+                      value={session.payee_vpa}
+                      label="Copy UPI ID"
+                      copiedLabel="Copied!"
+                      variant="compact"
+                      className="w-full"
+                    />
                   </div>
 
                   {/* Session Expired Refresh */}
@@ -850,7 +1032,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
           aria-labelledby="unlock-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
         >
-          <div className="vault-card relative w-full max-w-[460px] overflow-hidden rounded-2xl p-6 shadow-none">
+          <div className="vault-card relative max-h-[90vh] w-full max-w-[460px] overflow-y-auto rounded-2xl p-6 shadow-none">
             <div className="vault-ambient pointer-events-none absolute inset-0" />
             <div className="relative space-y-5">
               {/* Modal Header */}
@@ -950,6 +1132,15 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   />
                 </div>
               </div>
+
+              {/* 4. Post-PAID Delivery Verification & Trust Feedback */}
+              <DeliveryFeedbackCard
+                orderCode={unlocked.order_code}
+                initialRating={unlocked.feedback_rating}
+                initialReason={unlocked.feedback_reason}
+                initialSubmittedAt={unlocked.feedback_submitted_at}
+                compact={true}
+              />
             </div>
           </div>
         </div>

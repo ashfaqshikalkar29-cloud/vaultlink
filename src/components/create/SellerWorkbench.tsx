@@ -494,7 +494,7 @@ export function SellerWorkbench() {
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
-                  <span>Encrypting Vault Link...</span>
+                  <span>Verifying Live URL &amp; Encrypting...</span>
                 </>
               ) : (
                 <>

@@ -32,6 +32,18 @@ export async function POST(
       );
     }
 
+    if (link.is_frozen) {
+      return NextResponse.json(
+        {
+          error: "LinkFrozen",
+          message:
+            link.freeze_reason ||
+            "This vault link has been frozen due to buyer safety reports.",
+        },
+        { status: 403, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
     const body = await req.json().catch(() => ({}));
     const forceFallback =
       Boolean(body?.force_fallback) && isDevFallbackAllowed();

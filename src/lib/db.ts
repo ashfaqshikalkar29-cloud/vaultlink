@@ -8,6 +8,8 @@ import {
 } from "@/lib/pricing";
 import { generateOrderCode, generateSlug } from "@/lib/ids";
 import type {
+  FeedbackRating,
+  FeedbackReason,
   OrderStatus,
   PublicVaultLink,
   VaultLinkRecord,
@@ -20,6 +22,13 @@ interface LocalDevStore {
 }
 
 const DEV_STORE_PATH = path.join(process.cwd(), ".vaultlink-dev.json");
+
+const PUBLIC_LINK_COLUMNS =
+  "id, slug, title, description, destination_domain, price_paise, buyer_fee_enabled, seller_avighnalink_id, platform_fee_bps, is_active, is_frozen, freeze_reason, verified_sales_count, positive_feedback_count, report_count, trust_score, url_verified_at, created_at";
+
+function computeTrustScore(positiveCount: number, reportCount: number): number {
+  return Math.max(0, Math.min(100, 75 + positiveCount * 3 - reportCount * 20));
+}
 
 function seedDefaultStore(): LocalDevStore {
   const now = new Date().toISOString();
@@ -37,6 +46,14 @@ function seedDefaultStore(): LocalDevStore {
         seller_avighnalink_id: "vaultdemo@okaxis",
         platform_fee_bps: DEFAULT_PLATFORM_FEE_BPS,
         is_active: true,
+        is_frozen: false,
+        freeze_reason: null,
+        verified_sales_count: 0,
+        positive_feedback_count: 0,
+        report_count: 0,
+        trust_score: 75,
+        url_status_code: 200,
+        url_verified_at: now,
         created_at: now,
       },
     ],
@@ -81,6 +98,13 @@ function toPublicVaultLink(link: VaultLinkRecord): PublicVaultLink {
     seller_avighnalink_id: link.seller_avighnalink_id,
     platform_fee_bps: link.platform_fee_bps,
     is_active: link.is_active,
+    is_frozen: Boolean(link.is_frozen),
+    freeze_reason: link.freeze_reason ?? null,
+    verified_sales_count: Number(link.verified_sales_count ?? 0),
+    positive_feedback_count: Number(link.positive_feedback_count ?? 0),
+    report_count: Number(link.report_count ?? 0),
+    trust_score: Number(link.trust_score ?? 75),
+    url_verified_at: link.url_verified_at ?? null,
     created_at: link.created_at,
   };
 }
@@ -93,6 +117,8 @@ export interface CreateVaultLinkInput {
   buyer_fee_enabled: boolean;
   seller_avighnalink_id: string;
   platform_fee_bps?: number;
+  url_status_code?: number | null;
+  url_verified_at?: string | null;
 }
 
 export async function createVaultLink(
@@ -118,10 +144,10 @@ export async function createVaultLink(
           seller_avighnalink_id: input.seller_avighnalink_id,
           platform_fee_bps,
           is_active: true,
+          url_status_code: input.url_status_code ?? null,
+          url_verified_at: input.url_verified_at ?? null,
         })
-        .select(
-          "id, slug, title, description, destination_domain, price_paise, buyer_fee_enabled, seller_avighnalink_id, platform_fee_bps, is_active, created_at"
-        )
+        .select(PUBLIC_LINK_COLUMNS)
         .single();
 
       if (!error && data) {
@@ -154,6 +180,14 @@ export async function createVaultLink(
     seller_avighnalink_id: input.seller_avighnalink_id,
     platform_fee_bps,
     is_active: true,
+    is_frozen: false,
+    freeze_reason: null,
+    verified_sales_count: 0,
+    positive_feedback_count: 0,
+    report_count: 0,
+    trust_score: 75,
+    url_status_code: input.url_status_code ?? null,
+    url_verified_at: input.url_verified_at ?? null,
     created_at: new Date().toISOString(),
   };
 
@@ -174,9 +208,7 @@ export async function getPublicVaultLinkBySlug(
   if (supabase) {
     const { data, error } = await supabase
       .from("vault_links")
-      .select(
-        "id, slug, title, description, destination_domain, price_paise, buyer_fee_enabled, seller_avighnalink_id, platform_fee_bps, is_active, created_at"
-      )
+      .select(PUBLIC_LINK_COLUMNS)
       .eq("slug", cleanSlug)
       .eq("is_active", true)
       .maybeSingle();
@@ -250,6 +282,10 @@ export async function createVaultOrder(
     utr: null,
     status: "PENDING",
     paid_at: null,
+    delivered_target_url: null,
+    feedback_rating: null,
+    feedback_reason: null,
+    feedback_submitted_at: null,
     created_at: new Date().toISOString(),
   };
 
@@ -267,7 +303,11 @@ export async function updateOrderSessionId(
   const payload: Record<string, unknown> = {
     avighnalink_session_id: sessionId,
   };
-  if (typeof totalPaidPaise === "number" && Number.isInteger(totalPaidPaise) && totalPaidPaise > 0) {
+  if (
+    typeof totalPaidPaise === "number" &&
+    Number.isInteger(totalPaidPaise) &&
+    totalPaidPaise > 0
+  ) {
     payload.total_paid_paise = totalPaidPaise;
   }
 
@@ -375,14 +415,69 @@ export async function updateVaultOrderStatus(params: {
   const supabase = createSupabaseAdmin();
 
   if (supabase) {
+    if (params.status === "PAID") {
+      // 1. Read order + parent link target_url so we can snapshot delivered_target_url atomically
+      const { data: existingOrder } = await supabase
+        .from("vault_orders")
+        .select("*")
+        .eq("order_code", cleanCode)
+        .maybeSingle();
+
+      if (!existingOrder) return null;
+
+      const { data: parentLink } = await supabase
+        .from("vault_links")
+        .select("target_url")
+        .eq("id", existingOrder.link_id)
+        .maybeSingle();
+
+      const snapshotUrl =
+        existingOrder.delivered_target_url || parentLink?.target_url || null;
+
+      // 2. Conditional transition WHERE status <> 'PAID' ensures exact-once sales increment
+      const transitionPayload: Record<string, unknown> = {
+        status: "PAID",
+        paid_at: existingOrder.paid_at || paidAtValue,
+        delivered_target_url: snapshotUrl,
+      };
+      if (params.utr !== undefined) {
+        transitionPayload.utr = params.utr;
+      }
+
+      const { data: transitioned, error: transErr } = await supabase
+        .from("vault_orders")
+        .update(transitionPayload)
+        .eq("order_code", cleanCode)
+        .neq("status", "PAID")
+        .select("*")
+        .maybeSingle();
+
+      if (!transErr && transitioned) {
+        await supabase.rpc("increment_vault_link_sales", {
+          p_link_id: transitioned.link_id,
+        });
+        return transitioned as VaultOrderRecord;
+      }
+
+      // Already PAID concurrently: update missing UTR if newly provided without incrementing sales
+      if (params.utr && !existingOrder.utr) {
+        const { data: updatedUtr } = await supabase
+          .from("vault_orders")
+          .update({ utr: params.utr })
+          .eq("order_code", cleanCode)
+          .select("*")
+          .maybeSingle();
+        if (updatedUtr) return updatedUtr as VaultOrderRecord;
+      }
+
+      return existingOrder as VaultOrderRecord;
+    }
+
     const updatePayload: Record<string, unknown> = {
       status: params.status,
     };
     if (params.utr !== undefined) {
       updatePayload.utr = params.utr;
-    }
-    if (params.status === "PAID") {
-      updatePayload.paid_at = paidAtValue;
     }
 
     const { data, error } = await supabase
@@ -402,17 +497,221 @@ export async function updateVaultOrderStatus(params: {
   );
   if (idx < 0) return null;
 
+  const prevOrder = store.orders[idx];
+  const wasPaid = prevOrder.status === "PAID";
+  const linkIdx = store.links.findIndex((l) => l.id === prevOrder.link_id);
+  const linkRecord = linkIdx >= 0 ? store.links[linkIdx] : null;
+
   store.orders[idx] = {
-    ...store.orders[idx],
+    ...prevOrder,
     status: params.status,
-    utr: params.utr !== undefined ? params.utr : store.orders[idx].utr,
+    utr: params.utr !== undefined ? params.utr : prevOrder.utr,
     paid_at:
       params.status === "PAID"
-        ? store.orders[idx].paid_at || paidAtValue
-        : store.orders[idx].paid_at,
+        ? prevOrder.paid_at || paidAtValue
+        : prevOrder.paid_at,
+    delivered_target_url:
+      params.status === "PAID"
+        ? prevOrder.delivered_target_url || linkRecord?.target_url || null
+        : prevOrder.delivered_target_url,
   };
+
+  if (params.status === "PAID" && !wasPaid && linkIdx >= 0) {
+    store.links[linkIdx] = {
+      ...store.links[linkIdx],
+      verified_sales_count: Number(store.links[linkIdx].verified_sales_count || 0) + 1,
+    };
+  }
+
   writeLocalStore(store);
   return store.orders[idx];
+}
+
+export interface SubmitFeedbackResult {
+  ok: boolean;
+  code?: "NOT_FOUND" | "NOT_PAID" | "ALREADY_SUBMITTED" | "SERVER_ERROR";
+  message?: string;
+  order?: VaultOrderRecord;
+  linkTrust?: {
+    trust_score: number;
+    positive_feedback_count: number;
+    report_count: number;
+    is_frozen: boolean;
+    freeze_reason: string | null;
+  };
+}
+
+export async function submitOrderFeedback(params: {
+  orderCode: string;
+  rating: FeedbackRating;
+  reason?: FeedbackReason | null;
+}): Promise<SubmitFeedbackResult> {
+  const cleanCode = params.orderCode.trim().toUpperCase();
+  const submittedAt = new Date().toISOString();
+  const cleanReason =
+    params.rating === "REPORTED" ? params.reason || "OTHER" : null;
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const { data: order, error: orderErr } = await supabase
+      .from("vault_orders")
+      .select("*")
+      .eq("order_code", cleanCode)
+      .maybeSingle();
+
+    if (orderErr || !order) {
+      return { ok: false, code: "NOT_FOUND", message: "Order not found." };
+    }
+    if (order.status !== "PAID") {
+      return {
+        ok: false,
+        code: "NOT_PAID",
+        message: "Feedback is only allowed on paid orders.",
+      };
+    }
+    if (order.feedback_submitted_at) {
+      return {
+        ok: false,
+        code: "ALREADY_SUBMITTED",
+        message: "Feedback has already been submitted for this order.",
+      };
+    }
+
+    const { data: updatedOrder, error: updOrderErr } = await supabase
+      .from("vault_orders")
+      .update({
+        feedback_rating: params.rating,
+        feedback_reason: cleanReason,
+        feedback_submitted_at: submittedAt,
+      })
+      .eq("order_code", cleanCode)
+      .eq("status", "PAID")
+      .is("feedback_submitted_at", null)
+      .select("*")
+      .maybeSingle();
+
+    if (updOrderErr) {
+      return { ok: false, code: "SERVER_ERROR", message: updOrderErr.message };
+    }
+    if (!updatedOrder) {
+      return {
+        ok: false,
+        code: "ALREADY_SUBMITTED",
+        message: "Feedback has already been submitted for this order.",
+      };
+    }
+
+    const { data: link } = await supabase
+      .from("vault_links")
+      .select(
+        "id, positive_feedback_count, report_count, is_frozen, freeze_reason"
+      )
+      .eq("id", updatedOrder.link_id)
+      .single();
+
+    const nextPositive =
+      Number(link?.positive_feedback_count ?? 0) +
+      (params.rating === "WORKED" ? 1 : 0);
+    const nextReports =
+      Number(link?.report_count ?? 0) + (params.rating === "REPORTED" ? 1 : 0);
+    const nextTrustScore = computeTrustScore(nextPositive, nextReports);
+    const shouldFreeze = Boolean(link?.is_frozen) || nextReports >= 3;
+    const nextFreezeReason = shouldFreeze
+      ? link?.freeze_reason || "Auto-frozen after 3 verified buyer reports"
+      : null;
+
+    await supabase
+      .from("vault_links")
+      .update({
+        positive_feedback_count: nextPositive,
+        report_count: nextReports,
+        trust_score: nextTrustScore,
+        is_frozen: shouldFreeze,
+        freeze_reason: nextFreezeReason,
+      })
+      .eq("id", updatedOrder.link_id);
+
+    return {
+      ok: true,
+      order: updatedOrder as VaultOrderRecord,
+      linkTrust: {
+        trust_score: nextTrustScore,
+        positive_feedback_count: nextPositive,
+        report_count: nextReports,
+        is_frozen: shouldFreeze,
+        freeze_reason: nextFreezeReason,
+      },
+    };
+  }
+
+  // Local dev fallback store
+  const store = readLocalStore();
+  const orderIdx = store.orders.findIndex(
+    (o) => o.order_code.toUpperCase() === cleanCode
+  );
+  if (orderIdx < 0) {
+    return { ok: false, code: "NOT_FOUND", message: "Order not found." };
+  }
+  const order = store.orders[orderIdx];
+  if (order.status !== "PAID") {
+    return {
+      ok: false,
+      code: "NOT_PAID",
+      message: "Feedback is only allowed on paid orders.",
+    };
+  }
+  if (order.feedback_submitted_at) {
+    return {
+      ok: false,
+      code: "ALREADY_SUBMITTED",
+      message: "Feedback has already been submitted for this order.",
+    };
+  }
+
+  const updatedOrder: VaultOrderRecord = {
+    ...order,
+    feedback_rating: params.rating,
+    feedback_reason: cleanReason,
+    feedback_submitted_at: submittedAt,
+  };
+  store.orders[orderIdx] = updatedOrder;
+
+  const linkIdx = store.links.findIndex((l) => l.id === order.link_id);
+  const link = linkIdx >= 0 ? store.links[linkIdx] : null;
+  const nextPositive =
+    Number(link?.positive_feedback_count ?? 0) +
+    (params.rating === "WORKED" ? 1 : 0);
+  const nextReports =
+    Number(link?.report_count ?? 0) + (params.rating === "REPORTED" ? 1 : 0);
+  const nextTrustScore = computeTrustScore(nextPositive, nextReports);
+  const shouldFreeze = Boolean(link?.is_frozen) || nextReports >= 3;
+  const nextFreezeReason = shouldFreeze
+    ? link?.freeze_reason || "Auto-frozen after 3 verified buyer reports"
+    : null;
+
+  if (linkIdx >= 0) {
+    store.links[linkIdx] = {
+      ...store.links[linkIdx],
+      positive_feedback_count: nextPositive,
+      report_count: nextReports,
+      trust_score: nextTrustScore,
+      is_frozen: shouldFreeze,
+      freeze_reason: nextFreezeReason,
+    };
+  }
+
+  writeLocalStore(store);
+  return {
+    ok: true,
+    order: updatedOrder,
+    linkTrust: {
+      trust_score: nextTrustScore,
+      positive_feedback_count: nextPositive,
+      report_count: nextReports,
+      is_frozen: shouldFreeze,
+      freeze_reason: nextFreezeReason,
+    },
+  };
 }
 
 export interface VerifiedReceiptBundle {
@@ -442,11 +741,7 @@ export async function getOrderReceiptBundle(
 
     const { data: link, error: linkErr } = await supabase
       .from("vault_links")
-      .select(
-        order.status === "PAID"
-          ? "*"
-          : "id, slug, title, description, destination_domain, price_paise, buyer_fee_enabled, seller_avighnalink_id, platform_fee_bps, is_active, created_at"
-      )
+      .select(order.status === "PAID" ? "*" : PUBLIC_LINK_COLUMNS)
       .eq("id", order.link_id)
       .maybeSingle();
 
@@ -458,7 +753,10 @@ export async function getOrderReceiptBundle(
     return {
       order: typedOrder,
       link: toPublicVaultLink(typedLink),
-      target_url: typedOrder.status === "PAID" ? typedLink.target_url : null,
+      target_url:
+        typedOrder.status === "PAID"
+          ? typedOrder.delivered_target_url || typedLink.target_url
+          : null,
     };
   }
 
@@ -474,6 +772,9 @@ export async function getOrderReceiptBundle(
   return {
     order,
     link: toPublicVaultLink(link),
-    target_url: order.status === "PAID" ? link.target_url : null,
+    target_url:
+      order.status === "PAID"
+        ? order.delivered_target_url || link.target_url
+        : null,
   };
 }

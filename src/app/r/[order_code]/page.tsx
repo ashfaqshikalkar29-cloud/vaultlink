@@ -13,6 +13,7 @@ import { getOrderReceiptBundle } from "@/lib/db";
 import { formatInrFromPaise } from "@/lib/pricing";
 import { Navbar } from "@/components/ui/Navbar";
 import { ReceiptCopyActions } from "@/components/receipt/ReceiptCopyActions";
+import { DeliveryFeedbackCard } from "@/components/feedback/DeliveryFeedbackCard";
 
 export const dynamic = "force-dynamic";
 
@@ -246,6 +247,13 @@ export default async function ReceiptPage(context: {
                 <ReceiptCopyActions
                   targetUrl={target_url}
                   orderCode={order.order_code}
+                />
+
+                <DeliveryFeedbackCard
+                  orderCode={order.order_code}
+                  initialRating={order.feedback_rating}
+                  initialReason={order.feedback_reason}
+                  initialSubmittedAt={order.feedback_submitted_at}
                 />
               </div>
             </div>

@@ -1,4 +1,10 @@
 export type OrderStatus = "PENDING" | "PAID" | "FAILED";
+export type FeedbackRating = "WORKED" | "REPORTED";
+export type FeedbackReason =
+  | "DEAD_LINK"
+  | "FAKE_OR_WRONG_ASSET"
+  | "ACCESS_DENIED"
+  | "OTHER";
 
 /**
  * Full database record for `vault_links`.
@@ -16,6 +22,14 @@ export interface VaultLinkRecord {
   seller_avighnalink_id: string;
   platform_fee_bps: number;
   is_active: boolean;
+  is_frozen: boolean;
+  freeze_reason: string | null;
+  verified_sales_count: number;
+  positive_feedback_count: number;
+  report_count: number;
+  trust_score: number;
+  url_status_code: number | null;
+  url_verified_at: string | null;
   created_at: string;
 }
 
@@ -33,6 +47,13 @@ export interface PublicVaultLink {
   seller_avighnalink_id: string;
   platform_fee_bps: number;
   is_active: boolean;
+  is_frozen: boolean;
+  freeze_reason: string | null;
+  verified_sales_count: number;
+  positive_feedback_count: number;
+  report_count: number;
+  trust_score: number;
+  url_verified_at: string | null;
   created_at: string;
 }
 
@@ -47,6 +68,10 @@ export interface VaultOrderRecord {
   utr: string | null;
   status: OrderStatus;
   paid_at: string | null;
+  delivered_target_url: string | null;
+  feedback_rating: FeedbackRating | null;
+  feedback_reason: FeedbackReason | null;
+  feedback_submitted_at: string | null;
   created_at: string;
 }
 
@@ -97,4 +122,7 @@ export interface UnlockedPayload {
   total_paid_paise: number;
   paid_at: string | null;
   receipt_path: string;
+  feedback_rating: FeedbackRating | null;
+  feedback_reason: FeedbackReason | null;
+  feedback_submitted_at: string | null;
 }

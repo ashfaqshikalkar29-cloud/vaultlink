@@ -6,6 +6,7 @@ import {
   MIN_PRICE_PAISE,
   validateHttpsTargetUrl,
 } from "@/lib/pricing";
+import { verifyLiveDestinationUrl } from "@/lib/urlCheck";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,13 +21,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const urlCheck = validateHttpsTargetUrl(String(body.target_url || ""));
-    if (!urlCheck.valid || !urlCheck.normalized) {
+    const rawTargetUrl = String(body.target_url || "");
+    const syntaxCheck = validateHttpsTargetUrl(rawTargetUrl);
+    if (!syntaxCheck.valid || !syntaxCheck.normalized) {
       return NextResponse.json(
         {
           error: "ValidationError",
           field: "target_url",
-          message: urlCheck.error || "Invalid HTTPS target URL",
+          message: syntaxCheck.error || "Invalid HTTPS target URL",
         },
         { status: 400 }
       );
@@ -85,14 +87,30 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const liveUrlCheck = await verifyLiveDestinationUrl(syntaxCheck.normalized);
+    if (!liveUrlCheck.ok || !liveUrlCheck.normalizedUrl) {
+      return NextResponse.json(
+        {
+          error: "UnverifiedTargetUrl",
+          field: "target_url",
+          message:
+            liveUrlCheck.error ||
+            "Destination URL could not be verified as live.",
+        },
+        { status: liveUrlCheck.httpStatus || 422 }
+      );
+    }
+
     const link = await createVaultLink({
       title,
       description: rawDesc || null,
-      target_url: urlCheck.normalized,
+      target_url: liveUrlCheck.normalizedUrl,
       price_paise: pricePaise,
       buyer_fee_enabled: Boolean(body.buyer_fee_enabled),
       seller_avighnalink_id: sellerId,
       platform_fee_bps: DEFAULT_PLATFORM_FEE_BPS,
+      url_status_code: liveUrlCheck.statusCode ?? 200,
+      url_verified_at: liveUrlCheck.verifiedAt ?? new Date().toISOString(),
     });
 
     return NextResponse.json({ link }, { status: 201 });

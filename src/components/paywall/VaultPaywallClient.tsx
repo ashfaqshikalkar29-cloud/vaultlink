@@ -1,0 +1,946 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  ExternalLink,
+  Globe,
+  Loader2,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Terminal,
+  Unlock,
+} from "lucide-react";
+import { QRCodeSVG } from "qrcode.react";
+import { calculateFeeBreakdown, formatInrFromPaise, isValidUtr } from "@/lib/pricing";
+import { CopyButton } from "@/components/ui/CopyButton";
+import type {
+  CheckoutSessionPayload,
+  PublicVaultLink,
+  UnlockedPayload,
+} from "@/types/vaultlink";
+
+interface VaultPaywallClientProps {
+  link: PublicVaultLink;
+}
+
+type PaywallPhase = "INITIALIZING" | "LOCKED" | "VERIFYING" | "UNLOCKED" | "FAILED";
+
+function formatCountdown(seconds: number): string {
+  const safe = Math.max(0, seconds);
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+class CheckoutRequestError extends Error {
+  public readonly httpStatus: number;
+
+  constructor(httpStatus: number, message: string) {
+    super(message);
+    this.name = "CheckoutRequestError";
+    this.httpStatus = httpStatus;
+  }
+}
+
+const inflightCheckouts = new Map<string, Promise<CheckoutSessionPayload>>();
+
+async function requestCheckoutSession(
+  slug: string,
+  forceFallback: boolean
+): Promise<CheckoutSessionPayload> {
+  const key = `${slug}:${forceFallback ? "sim" : "live"}`;
+  const existing = inflightCheckouts.get(key);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const res = await fetch(`/api/links/${encodeURIComponent(slug)}/checkout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force_fallback: forceFallback }),
+      cache: "no-store",
+    });
+
+    const rawText = await res.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      data = {};
+    }
+
+    if (!res.ok) {
+      const upstreamStatus = Number(data.upstream_status);
+      const httpStatus =
+        Number.isFinite(upstreamStatus) && upstreamStatus >= 100
+          ? upstreamStatus
+          : res.status;
+      const detailMsg = String(
+        data.details ||
+          data.message ||
+          data.error ||
+          `Checkout initialization failed (HTTP ${httpStatus})`
+      );
+      throw new CheckoutRequestError(httpStatus, detailMsg);
+    }
+
+    return data as unknown as CheckoutSessionPayload;
+  })().finally(() => {
+    window.setTimeout(() => inflightCheckouts.delete(key), 1500);
+  });
+
+  inflightCheckouts.set(key, promise);
+  return promise;
+}
+
+export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
+  const [phase, setPhase] = useState<PaywallPhase>("INITIALIZING");
+  const [session, setSession] = useState<CheckoutSessionPayload | null>(null);
+  const [unlocked, setUnlocked] = useState<UnlockedPayload | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState<number>(300);
+
+  // Collapsible UTR fallback state
+  const [utrOpen, setUtrOpen] = useState(false);
+  const [utrInput, setUtrInput] = useState("");
+  const [utrSubmitting, setUtrSubmitting] = useState(false);
+  const [utrFeedback, setUtrFeedback] = useState<{
+    type: "error" | "info";
+    text: string;
+  } | null>(null);
+
+  // Dev Fallback Simulator controls
+  const [simulating, setSimulating] = useState(false);
+  const [simulatorEnabled, setSimulatorEnabled] = useState(false);
+  const [origin, setOrigin] = useState("");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      setOrigin(window.location.origin);
+    }
+  }, []);
+
+  const fees = useMemo(
+    () =>
+      calculateFeeBreakdown(
+        link.price_paise,
+        link.buyer_fee_enabled,
+        link.platform_fee_bps
+      ),
+    [link.price_paise, link.buyer_fee_enabled, link.platform_fee_bps]
+  );
+
+  const storageKey = `vaultlink_session_${link.slug}`;
+
+  const fetchUnlockPayload = useCallback(async (orderCode: string) => {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderCode)}/unlock`, {
+      method: "POST",
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      return false;
+    }
+    const data = (await res.json()) as UnlockedPayload;
+    setUnlocked(data);
+    setPhase("UNLOCKED");
+    return true;
+  }, []);
+
+  const startFreshCheckout = useCallback(
+    async (forceFallback = false) => {
+      setPhase("INITIALIZING");
+      setSession(null);
+      setErrorMsg(null);
+      setErrorStatus(null);
+      setUtrFeedback(null);
+
+      try {
+        const payload = await requestCheckoutSession(link.slug, forceFallback);
+        setSession(payload);
+        setSimulatorEnabled(payload.mode === "DEV_FALLBACK");
+        setPhase("LOCKED");
+
+        if (typeof window !== "undefined") {
+          window.sessionStorage.setItem(storageKey, JSON.stringify(payload));
+        }
+      } catch (err) {
+        if (typeof window !== "undefined") {
+          window.sessionStorage.removeItem(storageKey);
+        }
+        setSession(null);
+        setErrorStatus(err instanceof CheckoutRequestError ? err.httpStatus : null);
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Could not initialize UPI checkout."
+        );
+        setPhase("FAILED");
+      }
+    },
+    [link.slug, storageKey]
+  );
+
+  // Resume stored session on mount or initialize fresh checkout
+  useEffect(() => {
+    let cancelled = false;
+
+    async function boot() {
+      if (typeof window !== "undefined") {
+        const raw = window.sessionStorage.getItem(storageKey);
+        if (raw) {
+          try {
+            const saved = JSON.parse(raw) as CheckoutSessionPayload;
+            const notExpired =
+              saved.expires_at &&
+              new Date(saved.expires_at).getTime() > Date.now() + 10000;
+
+            if (saved.order_code && notExpired) {
+              const statusRes = await fetch(
+                `/api/orders/${encodeURIComponent(saved.order_code)}`,
+                { cache: "no-store" }
+              );
+              if (statusRes.ok) {
+                const statusData = await statusRes.json();
+                if (cancelled) return;
+                if (statusData.status === "PAID") {
+                  setSession(saved);
+                  const ok = await fetchUnlockPayload(saved.order_code);
+                  if (ok || cancelled) return;
+                } else if (
+                  statusData.status === "PENDING" &&
+                  saved.mode === "AVIGHNALINK_LIVE"
+                ) {
+                  setSession(saved);
+                  setSimulatorEnabled(false);
+                  setPhase(statusData.verifying ? "VERIFYING" : "LOCKED");
+                  return;
+                }
+              }
+            }
+          } catch {
+            // Fall through to fresh checkout
+          }
+        }
+      }
+
+      if (!cancelled) {
+        await startFreshCheckout(false);
+      }
+    }
+
+    boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchUnlockPayload, startFreshCheckout, storageKey]);
+
+  // Countdown timer synced to session.expires_at
+  useEffect(() => {
+    if (!session?.expires_at || phase === "UNLOCKED") return;
+
+    function updateTimer() {
+      const ms = new Date(session!.expires_at).getTime() - Date.now();
+      if (!Number.isFinite(ms)) return;
+      const secs = Math.max(0, Math.floor(ms / 1000));
+      setSecondsLeft(secs);
+    }
+
+    updateTimer();
+    const timer = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(timer);
+  }, [phase, session]);
+
+  // Live status poller while LOCKED or VERIFYING
+  useEffect(() => {
+    if (
+      !session?.order_code ||
+      (phase !== "LOCKED" && phase !== "VERIFYING")
+    ) {
+      return;
+    }
+
+    let active = true;
+    const poller = window.setInterval(async () => {
+      try {
+        const res = await fetch(
+          `/api/orders/${encodeURIComponent(session.order_code)}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok || !active) return;
+        const data = await res.json();
+
+        if (data.status === "PAID") {
+          await fetchUnlockPayload(session.order_code);
+        } else if (data.status === "FAILED") {
+          setPhase("FAILED");
+        } else if (data.verifying) {
+          setPhase("VERIFYING");
+        }
+      } catch {
+        // Silent retry on transient poll error
+      }
+    }, 2500);
+
+    return () => {
+      active = false;
+      window.clearInterval(poller);
+    };
+  }, [fetchUnlockPayload, phase, session?.order_code]);
+
+  async function handleSubmitUtr(e: React.FormEvent) {
+    e.preventDefault();
+    if (!session) return;
+    setUtrFeedback(null);
+
+    const cleaned = utrInput.replace(/\s+/g, "").trim();
+    if (!isValidUtr(cleaned)) {
+      setUtrFeedback({
+        type: "error",
+        text: "Enter an exact 12-digit numeric UPI UTR reference.",
+      });
+      return;
+    }
+
+    setUtrSubmitting(true);
+    try {
+      const res = await fetch(
+        `/api/orders/${encodeURIComponent(session.order_code)}/verify-utr`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ utr: cleaned }),
+        }
+      );
+
+      const data = await res.json();
+      if (!res.ok) {
+        setUtrFeedback({
+          type: "error",
+          text: data.message || "Could not verify UTR.",
+        });
+        return;
+      }
+
+      if (data.status === "PAID") {
+        setPhase("VERIFYING");
+        await fetchUnlockPayload(session.order_code);
+      } else {
+        setPhase("VERIFYING");
+        setUtrFeedback({
+          type: "info",
+          text:
+            data.message ||
+            "UTR submitted. Waiting for AvighnaLink bank confirmation...",
+        });
+      }
+    } catch {
+      setUtrFeedback({
+        type: "error",
+        text: "Network error submitting UTR. Please retry.",
+      });
+    } finally {
+      setUtrSubmitting(false);
+    }
+  }
+
+  async function handleSimulatePayment() {
+    if (!session) return;
+    setSimulating(true);
+    setErrorMsg(null);
+    try {
+      setPhase("VERIFYING");
+      const res = await fetch(
+        `/api/orders/${encodeURIComponent(session.order_code)}/simulate`,
+        { method: "POST" }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorMsg(data.message || "Simulator request rejected.");
+        setPhase("LOCKED");
+        return;
+      }
+      await fetchUnlockPayload(session.order_code);
+    } catch {
+      setErrorMsg("Failed to trigger simulator.");
+      setPhase("LOCKED");
+    } finally {
+      setSimulating(false);
+    }
+  }
+
+  async function handleToggleDevSimulator() {
+    const next = !simulatorEnabled;
+    setSimulatorEnabled(next);
+    if (next && session?.mode !== "DEV_FALLBACK") {
+      await startFreshCheckout(true);
+    } else if (!next && session?.mode === "DEV_FALLBACK") {
+      await startFreshCheckout(false);
+    }
+  }
+
+  const displayPayablePaise = session?.payable_paise ?? fees.totalBuyerPaysPaise;
+  const receiptFullUrl = unlocked
+    ? `${origin}${unlocked.receipt_path}`
+    : "";
+
+  return (
+    <>
+      <div className="relative mx-auto w-full max-w-[440px]">
+        <div className="vault-card relative overflow-hidden rounded-2xl">
+          <div className="vault-ambient pointer-events-none absolute inset-0" />
+
+          <div className="relative">
+            {/* Top Lock Header */}
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
+              <div className="flex items-center gap-2.5">
+                <span
+                  className={`flex h-8 w-8 items-center justify-center rounded-lg border ${
+                    phase === "UNLOCKED"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-[#10B981]"
+                      : "border-white/[0.08] bg-[#18181B] text-[#A1A1AA]"
+                  }`}
+                >
+                  {phase === "UNLOCKED" ? (
+                    <Unlock className="h-4 w-4" strokeWidth={1.5} />
+                  ) : phase === "VERIFYING" || phase === "INITIALIZING" ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-[#10B981]" strokeWidth={1.5} />
+                  ) : (
+                    <Lock className="h-4 w-4" strokeWidth={1.5} />
+                  )}
+                </span>
+                <div>
+                  <div className="font-mono-tabular text-xs font-medium text-[#FAFAFA]">
+                    {session?.order_code || "VL-••••••"}
+                  </div>
+                  <div className="font-mono-tabular text-[11px] text-[#71717A]">
+                    vaultlink.in/{link.slug}
+                  </div>
+                </div>
+              </div>
+
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium uppercase tracking-wider ${
+                  phase === "UNLOCKED"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-[#10B981]"
+                    : phase === "VERIFYING"
+                    ? "border-white/[0.16] bg-[#18181B] text-[#FAFAFA]"
+                    : phase === "FAILED"
+                    ? "border-red-500/30 bg-red-500/10 text-red-400"
+                    : "border-white/[0.08] bg-[#18181B] text-[#A1A1AA]"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    phase === "UNLOCKED"
+                      ? "bg-[#10B981]"
+                      : phase === "VERIFYING"
+                      ? "animate-pulse bg-[#10B981]"
+                      : phase === "FAILED"
+                      ? "bg-red-400"
+                      : "bg-[#71717A]"
+                  }`}
+                />
+                {phase === "INITIALIZING"
+                  ? "INIT"
+                  : phase === "UNLOCKED"
+                  ? "PAID"
+                  : phase}
+              </span>
+            </div>
+
+            {/* Main Card Content */}
+            <div className="p-6 space-y-5">
+              {/* Title + Description */}
+              <div className="space-y-1.5">
+                <h1 className="font-display text-xl font-semibold tracking-[-0.03em] text-[#FAFAFA]">
+                  {link.title}
+                </h1>
+                {link.description && (
+                  <p className="text-sm leading-relaxed text-[#A1A1AA]">
+                    {link.description}
+                  </p>
+                )}
+              </div>
+
+              {/* Masked Destination Pill */}
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5">
+                <div className="flex items-center gap-2 text-xs text-[#A1A1AA]">
+                  <Globe className="h-3.5 w-3.5 text-[#71717A]" strokeWidth={1.5} />
+                  <span className="font-mono-tabular">
+                    {phase === "UNLOCKED" ? "Unlocked" : "Locked"} ·{" "}
+                    {link.destination_domain}
+                  </span>
+                </div>
+                {phase !== "UNLOCKED" && (
+                  <span className="inline-flex items-center gap-1 font-mono-tabular text-[11px] text-[#71717A]">
+                    <Clock className="h-3 w-3" strokeWidth={1.5} />
+                    {formatCountdown(secondsLeft)}
+                  </span>
+                )}
+              </div>
+
+              {/* Monospace Price Breakdown */}
+              <div className="space-y-2 border-t border-white/[0.08] pt-4 text-xs">
+                <div className="flex items-center justify-between text-[#A1A1AA]">
+                  <span>Item Price</span>
+                  <span className="font-mono-tabular">
+                    {formatInrFromPaise(fees.basePricePaise)}
+                  </span>
+                </div>
+                {link.buyer_fee_enabled && (
+                  <div className="flex items-center justify-between text-[#A1A1AA]">
+                    <span>Convenience Fee (3%)</span>
+                    <span className="font-mono-tabular">
+                      +{formatInrFromPaise(fees.buyerFeePaise)}
+                    </span>
+                  </div>
+                )}
+                {session && session.extra_paise > 0 && (
+                  <div className="flex items-center justify-between text-[#71717A]">
+                    <span>Unique verification paise</span>
+                    <span className="font-mono-tabular">
+                      +{formatInrFromPaise(session.extra_paise)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 text-sm font-medium text-[#FAFAFA]">
+                  <span>Total Payable</span>
+                  <span className="font-mono-tabular text-base font-semibold text-[#FAFAFA]">
+                    {formatInrFromPaise(displayPayablePaise)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Error Banner (non-FAILED transient errors such as simulator failure) */}
+              {errorMsg && phase !== "FAILED" && (
+                <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+                  <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {/* Phase: INITIALIZING */}
+              {phase === "INITIALIZING" && (
+                <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-white/[0.08] bg-[#18181B] py-10">
+                  <Loader2
+                    className="h-6 w-6 animate-spin text-[#10B981]"
+                    strokeWidth={1.5}
+                  />
+                  <p className="text-xs text-[#A1A1AA]">
+                    Preparing single-scan UPI checkout...
+                  </p>
+                </div>
+              )}
+
+              {/* Phase: LOCKED or VERIFYING */}
+              {(phase === "LOCKED" || phase === "VERIFYING") && session && (
+                <div className="space-y-4">
+                  {/* QR Well */}
+                  <div className="flex flex-col items-center rounded-xl border border-white/[0.08] bg-[#18181B] p-5">
+                    <div className="rounded-xl bg-[#FAFAFA] p-3">
+                      <QRCodeSVG
+                        value={session.upi_intent_uri}
+                        size={176}
+                        level="M"
+                        bgColor="#FAFAFA"
+                        fgColor="#09090B"
+                      />
+                    </div>
+                    <div className="mt-3 flex items-center gap-2 text-xs text-[#A1A1AA]">
+                      {phase === "VERIFYING" ? (
+                        <>
+                          <Loader2
+                            className="h-3.5 w-3.5 animate-spin text-[#10B981]"
+                            strokeWidth={1.5}
+                          />
+                          <span className="text-[#FAFAFA]">
+                            Verifying UPI credit...
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#10B981]" />
+                          <span>
+                            Scan &amp; pay exact{" "}
+                            <strong className="font-mono-tabular font-semibold text-[#FAFAFA]">
+                              {formatInrFromPaise(displayPayablePaise)}
+                            </strong>
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono-tabular text-[11px] text-[#71717A]">
+                      VPA: {session.payee_vpa}
+                    </div>
+                  </div>
+
+                  {/* Mobile-First Primary UPI App Button */}
+                  <a
+                    href={session.upi_intent_uri}
+                    className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#10B981] text-sm font-semibold text-[#09090B] transition-all duration-150 hover:bg-[#059669] active:scale-[0.98]"
+                  >
+                    <Smartphone className="h-4 w-4" strokeWidth={1.5} />
+                    <span>
+                      Pay {formatInrFromPaise(displayPayablePaise)} via UPI App
+                    </span>
+                  </a>
+
+                  {/* Compact App Deep Links */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <a
+                      href={session.app_intent_uris.gpay}
+                      className="flex h-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#18181B] text-xs font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98]"
+                    >
+                      GPay
+                    </a>
+                    <a
+                      href={session.app_intent_uris.phonepe}
+                      className="flex h-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#18181B] text-xs font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98]"
+                    >
+                      PhonePe
+                    </a>
+                    <a
+                      href={session.app_intent_uris.paytm}
+                      className="flex h-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#18181B] text-xs font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98]"
+                    >
+                      Paytm
+                    </a>
+                  </div>
+
+                  {/* Session Expired Refresh */}
+                  {secondsLeft === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => startFreshCheckout(simulatorEnabled)}
+                      className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.16] bg-[#18181B] text-xs font-medium text-[#FAFAFA] transition-all active:scale-[0.98]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      <span>Session Expired — Generate New QR</span>
+                    </button>
+                  )}
+
+                  {/* Collapsible 12-Digit UTR Fallback */}
+                  <div className="border-t border-white/[0.08] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setUtrOpen((prev) => !prev)}
+                      className="flex w-full items-center justify-between py-1 text-xs font-medium text-[#A1A1AA] transition-colors hover:text-[#FAFAFA]"
+                    >
+                      <span>Already paid? Submit 12-digit UTR</span>
+                      {utrOpen ? (
+                        <ChevronUp className="h-4 w-4" strokeWidth={1.5} />
+                      ) : (
+                        <ChevronDown className="h-4 w-4" strokeWidth={1.5} />
+                      )}
+                    </button>
+
+                    {utrOpen && (
+                      <form onSubmit={handleSubmitUtr} className="mt-3 space-y-2.5">
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={12}
+                            value={utrInput}
+                            onChange={(e) =>
+                              setUtrInput(e.target.value.replace(/\D/g, ""))
+                            }
+                            placeholder="12-digit UTR (e.g. 412345678901)"
+                            className="h-10 min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#18181B] px-3 font-mono-tabular text-xs text-[#FAFAFA] placeholder-[#71717A] outline-none focus:border-white/[0.16]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={utrSubmitting}
+                            className="inline-flex h-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.16] bg-[#18181B] px-4 text-xs font-medium text-[#FAFAFA] transition-all hover:border-emerald-500/40 hover:text-[#10B981] active:scale-[0.98] disabled:opacity-50"
+                          >
+                            {utrSubmitting ? (
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin"
+                                strokeWidth={1.5}
+                              />
+                            ) : (
+                              "Verify UTR"
+                            )}
+                          </button>
+                        </div>
+
+                        {utrFeedback && (
+                          <p
+                            className={`text-xs ${
+                              utrFeedback.type === "error"
+                                ? "text-red-400"
+                                : "text-[#10B981]"
+                            }`}
+                          >
+                            {utrFeedback.text}
+                          </p>
+                        )}
+                      </form>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Phase: FAILED (NEVER render a static/fallback QR code when live rail fails) */}
+              {phase === "FAILED" && (
+                <div className="space-y-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-center">
+                  <div className="flex items-center justify-center gap-2 font-mono-tabular text-[11px] font-medium text-red-300">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                    <span>
+                      {errorStatus
+                        ? `AvighnaLink Live Error (HTTP ${errorStatus})`
+                        : "AvighnaLink Live Checkout Failed"}
+                    </span>
+                  </div>
+                  <p className="break-words font-mono-tabular text-xs leading-relaxed text-red-200/90">
+                    {errorMsg ||
+                      "This payment session expired or could not be initialized."}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => startFreshCheckout(false)}
+                    className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-white/[0.16] bg-[#18181B] px-4 text-xs font-medium text-[#FAFAFA] transition-all hover:border-white/30 active:scale-[0.98]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Phase: UNLOCKED inline summary (in addition to modal) */}
+              {phase === "UNLOCKED" && unlocked && (
+                <div className="space-y-3 border-t border-white/[0.08] pt-4">
+                  <div className="flex items-center justify-between text-xs text-[#10B981]">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <CheckCircle2 className="h-4 w-4" strokeWidth={1.5} />
+                      Payment Verified
+                    </span>
+                    <span className="font-mono-tabular text-[#71717A]">
+                      UTR {unlocked.utr || "CONFIRMED"}
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-3">
+                    <p className="break-all font-mono-tabular text-xs text-[#FAFAFA]">
+                      {unlocked.target_url}
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <CopyButton
+                      value={unlocked.target_url}
+                      label="Copy Target Link"
+                      copiedLabel="Copied"
+                      variant="primary"
+                      className="h-10 w-full rounded-xl text-xs"
+                    />
+                    <Link
+                      href={unlocked.receipt_path}
+                      className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#18181B] text-xs font-medium text-[#FAFAFA] transition-all hover:border-white/[0.16] active:scale-[0.98]"
+                    >
+                      <span>Receipt Pass</span>
+                      <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </Link>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Subtle Monospace Rail Status Pill in Paywall Card Footer */}
+            {session && (
+              <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0B0B0E]/80 px-6 py-2.5 font-mono-tabular text-[11px]">
+                {session.mode === "AVIGHNALINK_LIVE" ? (
+                  <span className="inline-flex min-w-0 items-center gap-2 text-[#A1A1AA]">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#10B981]" />
+                    <span className="truncate">
+                      LIVE · {session.avighnalink_session_id}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="inline-flex min-w-0 items-center gap-2 text-[#F59E0B]">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#F59E0B]" />
+                    <span className="truncate">
+                      SIMULATOR · DO NOT PAY REAL UPI
+                    </span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Dev Fallback Simulator Toggle & Bar */}
+        {phase !== "UNLOCKED" &&
+          session &&
+          (session.mode === "DEV_FALLBACK" || session.dev_fallback_allowed) && (
+          <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#111113] px-4 py-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-[#A1A1AA]">
+                <Terminal className="h-3.5 w-3.5 text-[#71717A]" strokeWidth={1.5} />
+                <span>
+                  {session.mode === "DEV_FALLBACK"
+                    ? "Dev Fallback Simulator"
+                    : "AvighnaLink Live"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleToggleDevSimulator}
+                className="font-mono-tabular text-[11px] text-[#71717A] underline decoration-white/20 underline-offset-4 hover:text-[#FAFAFA]"
+              >
+                {simulatorEnabled ? "Use Live Rail" : "Enable Dev Simulator"}
+              </button>
+            </div>
+
+            {session.fallback_reason && (
+              <p className="mt-1.5 text-[11px] text-[#71717A]">
+                {session.fallback_reason}
+              </p>
+            )}
+
+            {(session.mode === "DEV_FALLBACK" || simulatorEnabled) && (
+              <button
+                type="button"
+                disabled={simulating}
+                onClick={handleSimulatePayment}
+                className="mt-3 flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-xs font-medium text-[#10B981] transition-all duration-150 hover:bg-emerald-500/15 active:scale-[0.98] disabled:opacity-50"
+              >
+                {simulating ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                    <span>Simulating Bank Credit...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Simulate Instant UPI Payment</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* CRITICAL: Copy-and-Redirect Precaution Modal upon PAID */}
+      {phase === "UNLOCKED" && unlocked && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unlock-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <div className="vault-card relative w-full max-w-[460px] overflow-hidden rounded-2xl p-6 shadow-none">
+            <div className="vault-ambient pointer-events-none absolute inset-0" />
+            <div className="relative space-y-5">
+              {/* Modal Header */}
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono-tabular text-xs font-medium text-[#10B981]">
+                  <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  VERIFIED PAID
+                </span>
+                <span className="font-mono-tabular text-xs text-[#71717A]">
+                  {unlocked.order_code}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <h2
+                  id="unlock-modal-title"
+                  className="font-display text-xl font-semibold tracking-[-0.03em] text-[#FAFAFA]"
+                >
+                  Vault Unlocked
+                </h2>
+                <p className="text-xs text-[#A1A1AA]">
+                  {link.title} · {formatInrFromPaise(unlocked.total_paid_paise)}
+                </p>
+              </div>
+
+              {/* 1. Prominent Warm Amber Precaution Banner */}
+              <div className="flex items-start gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5">
+                <AlertTriangle
+                  className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]"
+                  strokeWidth={1.5}
+                />
+                <p className="text-xs leading-relaxed text-amber-200">
+                  Copy this link before opening — some apps open links in temporary
+                  in-app browsers. Bookmark your permanent receipt below so you never
+                  lose access.
+                </p>
+              </div>
+
+              {/* 2. Monospace Revealed Target URL + Primary Copy & Open */}
+              <div className="space-y-3">
+                <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-3.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#71717A]">
+                    <span>Revealed Destination</span>
+                    <span className="font-mono-tabular">
+                      {unlocked.destination_domain}
+                    </span>
+                  </div>
+                  <p className="break-all font-mono-tabular text-xs sm:text-sm text-[#FAFAFA]">
+                    {unlocked.target_url}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <CopyButton
+                    value={unlocked.target_url}
+                    label="Copy Target Link"
+                    copiedLabel="Copied"
+                    variant="primary"
+                    className="w-full"
+                  />
+                  <a
+                    href={unlocked.target_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.16] bg-[#18181B] px-4 text-sm font-medium text-[#FAFAFA] transition-all duration-150 hover:border-white/30 active:scale-[0.98]"
+                  >
+                    <span>Open Link in New Tab</span>
+                    <ExternalLink className="h-4 w-4" strokeWidth={1.5} />
+                  </a>
+                </div>
+              </div>
+
+              {/* 3. Permanent Receipt Vault Link */}
+              <div className="rounded-xl border border-white/[0.08] bg-[#09090B] p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-[#A1A1AA]">
+                    Permanent Receipt Vault
+                  </span>
+                  <Link
+                    href={unlocked.receipt_path}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#10B981] hover:underline"
+                  >
+                    Open Receipt
+                    <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
+                  </Link>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-mono-tabular text-xs text-[#FAFAFA]">
+                    {receiptFullUrl || unlocked.receipt_path}
+                  </span>
+                  <CopyButton
+                    value={receiptFullUrl || unlocked.receipt_path}
+                    label="Copy Receipt Link"
+                    copiedLabel="Copied"
+                    variant="compact"
+                    className="shrink-0"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,50 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --vl-canvas: #09090b;
+  --vl-surface: #111113;
+  --vl-well: #18181b;
+  --vl-border: rgba(255, 255, 255, 0.08);
+  --vl-border-hover: rgba(255, 255, 255, 0.16);
+  --vl-text-primary: #fafafa;
+  --vl-text-secondary: #a1a1aa;
+  --vl-text-muted: #71717a;
+  --vl-emerald: #10b981;
+  --vl-amber: #f59e0b;
+}
+
+html {
+  background-color: #09090b;
+  color-scheme: dark;
+}
+
+body {
+  background-color: #09090b;
+  color: #fafafa;
+  overflow-x: hidden;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.vault-ambient {
+  background: radial-gradient(
+    600px circle at 50% 0%,
+    rgba(16, 185, 129, 0.06),
+    transparent 70%
+  );
+}
+
+.vault-card {
+  background-color: #111113;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.vault-well {
+  background-color: #18181b;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}

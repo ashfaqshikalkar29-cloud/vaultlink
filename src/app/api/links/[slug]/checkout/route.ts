@@ -1,18 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   createVaultOrder,
-  getPublicVaultLinkBySlug,
+  getVaultLinkWithSellerForCheckout,
   updateOrderSessionId,
   updateVaultOrderStatus,
 } from "@/lib/db";
-import { calculateFeeBreakdown } from "@/lib/pricing";
+import { calculateFeeBreakdown, UPI_VPA_REGEX } from "@/lib/pricing";
 import {
   AvighnaLinkUpstreamError,
   buildUPIIntentURIs,
   createAvighnaLinkSession,
   isDevFallbackAllowed,
 } from "@/lib/avighnalink";
-import type { CheckoutSessionPayload } from "@/types/vaultlink";
+import type { ApprovalMode, CheckoutSessionPayload } from "@/types/vaultlink";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -23,14 +23,16 @@ export async function POST(
 ) {
   try {
     const { slug } = await context.params;
-    const link = await getPublicVaultLinkBySlug(slug);
+    const bundle = await getVaultLinkWithSellerForCheckout(slug);
 
-    if (!link) {
+    if (!bundle) {
       return NextResponse.json(
         { error: "NotFound", message: "Vault link not found or inactive" },
         { status: 404, headers: { "Cache-Control": "no-store" } }
       );
     }
+
+    const { link, seller } = bundle;
 
     if (link.is_frozen) {
       return NextResponse.json(
@@ -54,6 +56,12 @@ export async function POST(
       link.platform_fee_bps
     );
 
+    const approvalMode: ApprovalMode =
+      link.approval_mode === "AUTO" ? "AUTO" : "MANUAL";
+    const resolvedPayeeVpa = seller?.upi_vpa || link.seller_avighnalink_id;
+    const resolvedPayeeName =
+      seller?.display_name || link.title.trim().slice(0, 32) || "VaultLink";
+
     const order = await createVaultOrder({
       link_id: link.id,
       amount_paise: fees.basePricePaise,
@@ -64,13 +72,13 @@ export async function POST(
 
     let session;
     if (forceFallback) {
-      const cleanSeller = link.seller_avighnalink_id.trim();
-      const payeeVpa = /^[\w.\-]+@[\w.\-]+$/.test(cleanSeller)
+      const cleanSeller = resolvedPayeeVpa.trim();
+      const payeeVpa = UPI_VPA_REGEX.test(cleanSeller)
         ? cleanSeller.toLowerCase()
-        : "vaultseller@okaxis";
+        : "vaultdemo@okaxis";
       const intentUris = buildUPIIntentURIs({
         pa: payeeVpa,
-        pn: "VaultLink Escrow",
+        pn: resolvedPayeeName,
         amPaise: fees.totalBuyerPaysPaise,
         orderId: order.order_code,
         note: `VaultLink_${link.slug}`,
@@ -80,7 +88,7 @@ export async function POST(
         payable_paise: fees.totalBuyerPaysPaise,
         extra_paise: 0,
         payee_vpa: payeeVpa,
-        payee_name: "VaultLink Escrow",
+        payee_name: resolvedPayeeName,
         upi_intent_uri: intentUris.standard,
         app_intent_uris: intentUris,
         expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
@@ -95,6 +103,11 @@ export async function POST(
           title: link.title,
           totalPayablePaise: fees.totalBuyerPaysPaise,
           sellerAvighnaLinkId: link.seller_avighnalink_id,
+          payeeName: resolvedPayeeName,
+          payeeVpa: resolvedPayeeVpa,
+          approvalMode,
+          onBehalfOf: seller?.avighnalink_app_id ?? null,
+          telegramChatId: seller?.telegram_chat_id ?? null,
         });
       } catch (upstreamErr) {
         const upstreamStatus =
@@ -108,6 +121,8 @@ export async function POST(
         await updateVaultOrderStatus({
           orderCode: order.order_code,
           status: "FAILED",
+          rawUpstreamStatus: `UPSTREAM_${upstreamStatus}`,
+          rejectionReason: details,
         });
         return NextResponse.json(
           {
@@ -140,7 +155,10 @@ export async function POST(
       app_intent_uris: session.app_intent_uris,
       payee_vpa: session.payee_vpa,
       payee_name: session.payee_name,
+      approval_mode: approvalMode,
       status: order.status,
+      raw_upstream_status: order.raw_upstream_status ?? null,
+      rejection_reason: order.rejection_reason ?? null,
       expires_at: session.expires_at,
       mode: session.mode,
       dev_fallback_allowed: isDevFallbackAllowed(),

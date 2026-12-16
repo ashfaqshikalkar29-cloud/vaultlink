@@ -74,7 +74,8 @@ create policy "deny_anon_vault_orders"
   with check (false);
 
 -- Safe read-only projection function (explicitly omits target_url)
-create or replace function public.get_public_vault_link(p_slug text)
+drop function if exists public.get_public_vault_link(text);
+create function public.get_public_vault_link(p_slug text)
 returns table (
   id uuid,
   slug text,

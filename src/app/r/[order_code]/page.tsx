@@ -14,6 +14,7 @@ import { formatInrFromPaise } from "@/lib/pricing";
 import { Navbar } from "@/components/ui/Navbar";
 import { ReceiptCopyActions } from "@/components/receipt/ReceiptCopyActions";
 import { DeliveryFeedbackCard } from "@/components/feedback/DeliveryFeedbackCard";
+import { PlgFooter } from "@/components/ui/PlgFooter";
 
 export const dynamic = "force-dynamic";
 
@@ -258,6 +259,8 @@ export default async function ReceiptPage(context: {
               </div>
             </div>
           </div>
+
+          <PlgFooter />
         </div>
       </main>
     </div>

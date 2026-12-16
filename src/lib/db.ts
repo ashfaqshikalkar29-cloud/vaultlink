@@ -8,15 +8,18 @@ import {
 } from "@/lib/pricing";
 import { generateOrderCode, generateSlug } from "@/lib/ids";
 import type {
+  ApprovalMode,
   FeedbackRating,
   FeedbackReason,
   OrderStatus,
   PublicVaultLink,
   VaultLinkRecord,
   VaultOrderRecord,
+  VaultSellerRecord,
 } from "@/types/vaultlink";
 
 interface LocalDevStore {
+  sellers: VaultSellerRecord[];
   links: VaultLinkRecord[];
   orders: VaultOrderRecord[];
 }
@@ -24,7 +27,7 @@ interface LocalDevStore {
 const DEV_STORE_PATH = path.join(process.cwd(), ".vaultlink-dev.json");
 
 const PUBLIC_LINK_COLUMNS =
-  "id, slug, title, description, destination_domain, price_paise, buyer_fee_enabled, seller_avighnalink_id, platform_fee_bps, is_active, is_frozen, freeze_reason, verified_sales_count, positive_feedback_count, report_count, trust_score, url_verified_at, created_at";
+  "id, slug, title, description, destination_domain, price_paise, buyer_fee_enabled, seller_avighnalink_id, seller_id, approval_mode, platform_fee_bps, is_active, is_frozen, freeze_reason, verified_sales_count, positive_feedback_count, report_count, trust_score, url_verified_at, created_at";
 
 function computeTrustScore(positiveCount: number, reportCount: number): number {
   return Math.max(0, Math.min(100, 75 + positiveCount * 3 - reportCount * 20));
@@ -33,6 +36,7 @@ function computeTrustScore(positiveCount: number, reportCount: number): number {
 function seedDefaultStore(): LocalDevStore {
   const now = new Date().toISOString();
   return {
+    sellers: [],
     links: [
       {
         id: "00000000-0000-4000-8000-000000000001",
@@ -44,6 +48,8 @@ function seedDefaultStore(): LocalDevStore {
         price_paise: 4900,
         buyer_fee_enabled: false,
         seller_avighnalink_id: "vaultdemo@okaxis",
+        seller_id: null,
+        approval_mode: "AUTO",
         platform_fee_bps: DEFAULT_PLATFORM_FEE_BPS,
         is_active: true,
         is_frozen: false,
@@ -65,9 +71,13 @@ function readLocalStore(): LocalDevStore {
   try {
     if (fs.existsSync(DEV_STORE_PATH)) {
       const raw = fs.readFileSync(DEV_STORE_PATH, "utf8");
-      const parsed = JSON.parse(raw) as LocalDevStore;
+      const parsed = JSON.parse(raw) as Partial<LocalDevStore>;
       if (Array.isArray(parsed.links) && Array.isArray(parsed.orders)) {
-        return parsed;
+        return {
+          sellers: Array.isArray(parsed.sellers) ? parsed.sellers : [],
+          links: parsed.links,
+          orders: parsed.orders,
+        };
       }
     }
   } catch (err) {
@@ -96,6 +106,8 @@ function toPublicVaultLink(link: VaultLinkRecord): PublicVaultLink {
     price_paise: link.price_paise,
     buyer_fee_enabled: link.buyer_fee_enabled,
     seller_avighnalink_id: link.seller_avighnalink_id,
+    seller_id: link.seller_id ?? null,
+    approval_mode: link.approval_mode === "AUTO" ? "AUTO" : "MANUAL",
     platform_fee_bps: link.platform_fee_bps,
     is_active: link.is_active,
     is_frozen: Boolean(link.is_frozen),
@@ -109,6 +121,90 @@ function toPublicVaultLink(link: VaultLinkRecord): PublicVaultLink {
   };
 }
 
+export async function getSellerByUserId(
+  userId: string
+): Promise<VaultSellerRecord | null> {
+  const supabase = createSupabaseAdmin();
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("vault_sellers")
+      .select("*")
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (error || !data) return null;
+    return data as VaultSellerRecord;
+  }
+
+  const store = readLocalStore();
+  return store.sellers.find((s) => s.user_id === userId) || null;
+}
+
+export interface UpsertSellerProfileInput {
+  user_id: string;
+  email: string | null;
+  display_name: string;
+  upi_vpa: string;
+  telegram_chat_id: string | null;
+  default_approval_mode: ApprovalMode;
+  avighnalink_app_id: string | null;
+}
+
+export async function upsertSellerProfile(
+  input: UpsertSellerProfileInput
+): Promise<VaultSellerRecord> {
+  const now = new Date().toISOString();
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("vault_sellers")
+      .upsert(
+        {
+          user_id: input.user_id,
+          email: input.email,
+          display_name: input.display_name,
+          upi_vpa: input.upi_vpa,
+          telegram_chat_id: input.telegram_chat_id,
+          default_approval_mode: input.default_approval_mode,
+          avighnalink_app_id: input.avighnalink_app_id,
+          updated_at: now,
+        },
+        { onConflict: "user_id" }
+      )
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new Error(error?.message || "Failed to save seller profile.");
+    }
+    return data as VaultSellerRecord;
+  }
+
+  const store = readLocalStore();
+  const idx = store.sellers.findIndex((s) => s.user_id === input.user_id);
+  const record: VaultSellerRecord = {
+    id: idx >= 0 ? store.sellers[idx].id : crypto.randomUUID(),
+    user_id: input.user_id,
+    email: input.email,
+    display_name: input.display_name,
+    upi_vpa: input.upi_vpa,
+    telegram_chat_id: input.telegram_chat_id,
+    default_approval_mode: input.default_approval_mode,
+    avighnalink_app_id: input.avighnalink_app_id,
+    created_at: idx >= 0 ? store.sellers[idx].created_at : now,
+    updated_at: now,
+  };
+
+  if (idx >= 0) {
+    store.sellers[idx] = record;
+  } else {
+    store.sellers.unshift(record);
+  }
+  writeLocalStore(store);
+  return record;
+}
+
 export interface CreateVaultLinkInput {
   title: string;
   description: string | null;
@@ -116,6 +212,8 @@ export interface CreateVaultLinkInput {
   price_paise: number;
   buyer_fee_enabled: boolean;
   seller_avighnalink_id: string;
+  seller_id?: string | null;
+  approval_mode?: ApprovalMode;
   platform_fee_bps?: number;
   url_status_code?: number | null;
   url_verified_at?: string | null;
@@ -126,6 +224,7 @@ export async function createVaultLink(
 ): Promise<PublicVaultLink> {
   const destination_domain = extractDestinationDomain(input.target_url);
   const platform_fee_bps = input.platform_fee_bps ?? DEFAULT_PLATFORM_FEE_BPS;
+  const approval_mode: ApprovalMode = input.approval_mode ?? "MANUAL";
   const supabase = createSupabaseAdmin();
 
   if (supabase) {
@@ -142,6 +241,8 @@ export async function createVaultLink(
           price_paise: input.price_paise,
           buyer_fee_enabled: input.buyer_fee_enabled,
           seller_avighnalink_id: input.seller_avighnalink_id,
+          seller_id: input.seller_id ?? null,
+          approval_mode,
           platform_fee_bps,
           is_active: true,
           url_status_code: input.url_status_code ?? null,
@@ -178,6 +279,8 @@ export async function createVaultLink(
     price_paise: input.price_paise,
     buyer_fee_enabled: input.buyer_fee_enabled,
     seller_avighnalink_id: input.seller_avighnalink_id,
+    seller_id: input.seller_id ?? null,
+    approval_mode,
     platform_fee_bps,
     is_active: true,
     is_frozen: false,
@@ -197,7 +300,7 @@ export async function createVaultLink(
 }
 
 /**
- * Safe public lookup by slug — NEVER returns target_url.
+ * Safe public lookup by slug — NEVER returns target_url or telegram_chat_id.
  */
 export async function getPublicVaultLinkBySlug(
   slug: string
@@ -222,6 +325,36 @@ export async function getPublicVaultLinkBySlug(
     (l) => l.slug.toLowerCase() === cleanSlug && l.is_active
   );
   return found ? toPublicVaultLink(found) : null;
+}
+
+/**
+ * Server-internal lookup for checkout initiation (loads seller routing details).
+ * NEVER expose seller telegram_chat_id or target_url to clients.
+ */
+export async function getVaultLinkWithSellerForCheckout(slug: string): Promise<{
+  link: PublicVaultLink;
+  seller: VaultSellerRecord | null;
+} | null> {
+  const link = await getPublicVaultLinkBySlug(slug);
+  if (!link) return null;
+
+  if (!link.seller_id) {
+    return { link, seller: null };
+  }
+
+  const supabase = createSupabaseAdmin();
+  if (supabase) {
+    const { data } = await supabase
+      .from("vault_sellers")
+      .select("*")
+      .eq("id", link.seller_id)
+      .maybeSingle();
+    return { link, seller: (data as VaultSellerRecord) || null };
+  }
+
+  const store = readLocalStore();
+  const seller = store.sellers.find((s) => s.id === link.seller_id) || null;
+  return { link, seller };
 }
 
 export interface CreateVaultOrderInput {
@@ -281,6 +414,8 @@ export async function createVaultOrder(
     avighnalink_session_id: input.avighnalink_session_id,
     utr: null,
     status: "PENDING",
+    raw_upstream_status: null,
+    rejection_reason: null,
     paid_at: null,
     delivered_target_url: null,
     feedback_rating: null,
@@ -408,6 +543,8 @@ export async function updateVaultOrderStatus(params: {
   status: OrderStatus;
   utr?: string | null;
   paidAt?: string | null;
+  rawUpstreamStatus?: string | null;
+  rejectionReason?: string | null;
 }): Promise<VaultOrderRecord | null> {
   const cleanCode = params.orderCode.trim().toUpperCase();
   const paidAtValue =
@@ -416,7 +553,6 @@ export async function updateVaultOrderStatus(params: {
 
   if (supabase) {
     if (params.status === "PAID") {
-      // 1. Read order + parent link target_url so we can snapshot delivered_target_url atomically
       const { data: existingOrder } = await supabase
         .from("vault_orders")
         .select("*")
@@ -434,14 +570,17 @@ export async function updateVaultOrderStatus(params: {
       const snapshotUrl =
         existingOrder.delivered_target_url || parentLink?.target_url || null;
 
-      // 2. Conditional transition WHERE status <> 'PAID' ensures exact-once sales increment
       const transitionPayload: Record<string, unknown> = {
         status: "PAID",
         paid_at: existingOrder.paid_at || paidAtValue,
         delivered_target_url: snapshotUrl,
+        rejection_reason: null,
       };
       if (params.utr !== undefined) {
         transitionPayload.utr = params.utr;
+      }
+      if (params.rawUpstreamStatus !== undefined) {
+        transitionPayload.raw_upstream_status = params.rawUpstreamStatus;
       }
 
       const { data: transitioned, error: transErr } = await supabase
@@ -459,7 +598,6 @@ export async function updateVaultOrderStatus(params: {
         return transitioned as VaultOrderRecord;
       }
 
-      // Already PAID concurrently: update missing UTR if newly provided without incrementing sales
       if (params.utr && !existingOrder.utr) {
         const { data: updatedUtr } = await supabase
           .from("vault_orders")
@@ -479,15 +617,26 @@ export async function updateVaultOrderStatus(params: {
     if (params.utr !== undefined) {
       updatePayload.utr = params.utr;
     }
+    if (params.rawUpstreamStatus !== undefined) {
+      updatePayload.raw_upstream_status = params.rawUpstreamStatus;
+    }
+    if (params.rejectionReason !== undefined) {
+      updatePayload.rejection_reason = params.rejectionReason;
+    }
 
+    // Never downgrade an already-PAID order
     const { data, error } = await supabase
       .from("vault_orders")
       .update(updatePayload)
       .eq("order_code", cleanCode)
+      .neq("status", "PAID")
       .select("*")
       .maybeSingle();
 
-    if (error || !data) return null;
+    if (error) return null;
+    if (!data) {
+      return getVaultOrderByCode(cleanCode);
+    }
     return data as VaultOrderRecord;
   }
 
@@ -499,6 +648,10 @@ export async function updateVaultOrderStatus(params: {
 
   const prevOrder = store.orders[idx];
   const wasPaid = prevOrder.status === "PAID";
+  if (wasPaid && params.status !== "PAID") {
+    return prevOrder;
+  }
+
   const linkIdx = store.links.findIndex((l) => l.id === prevOrder.link_id);
   const linkRecord = linkIdx >= 0 ? store.links[linkIdx] : null;
 
@@ -506,6 +659,16 @@ export async function updateVaultOrderStatus(params: {
     ...prevOrder,
     status: params.status,
     utr: params.utr !== undefined ? params.utr : prevOrder.utr,
+    raw_upstream_status:
+      params.rawUpstreamStatus !== undefined
+        ? params.rawUpstreamStatus
+        : prevOrder.raw_upstream_status,
+    rejection_reason:
+      params.status === "PAID"
+        ? null
+        : params.rejectionReason !== undefined
+        ? params.rejectionReason
+        : prevOrder.rejection_reason,
     paid_at:
       params.status === "PAID"
         ? prevOrder.paid_at || paidAtValue
@@ -519,7 +682,8 @@ export async function updateVaultOrderStatus(params: {
   if (params.status === "PAID" && !wasPaid && linkIdx >= 0) {
     store.links[linkIdx] = {
       ...store.links[linkIdx],
-      verified_sales_count: Number(store.links[linkIdx].verified_sales_count || 0) + 1,
+      verified_sales_count:
+        Number(store.links[linkIdx].verified_sales_count || 0) + 1,
     };
   }
 

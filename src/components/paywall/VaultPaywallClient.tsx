@@ -30,6 +30,7 @@ import {
   isValidUtr,
 } from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
+import { PlgFooter } from "@/components/ui/PlgFooter";
 import { DeliveryFeedbackCard } from "@/components/feedback/DeliveryFeedbackCard";
 import type {
   CheckoutSessionPayload,
@@ -41,7 +42,14 @@ interface VaultPaywallClientProps {
   link: PublicVaultLink;
 }
 
-type PaywallPhase = "INITIALIZING" | "LOCKED" | "VERIFYING" | "UNLOCKED" | "FAILED";
+type PaywallPhase =
+  | "INITIALIZING"
+  | "LOCKED"
+  | "VERIFYING"
+  | "REJECTED"
+  | "EXPIRED"
+  | "UNLOCKED"
+  | "FAILED";
 
 function formatCountdown(seconds: number): string {
   const safe = Math.max(0, seconds);
@@ -118,9 +126,11 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(300);
 
-  // Collapsible UTR fallback state
+  // UTR submission & rejection state
   const [utrOpen, setUtrOpen] = useState(false);
   const [utrInput, setUtrInput] = useState("");
+  const [submittedUtr, setSubmittedUtr] = useState<string | null>(null);
+  const [rejectionReason, setRejectionReason] = useState<string | null>(null);
   const [utrSubmitting, setUtrSubmitting] = useState(false);
   const [utrFeedback, setUtrFeedback] = useState<{
     type: "error" | "info";
@@ -155,10 +165,13 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
   const storageKey = `vaultlink_session_${link.slug}`;
 
   const fetchUnlockPayload = useCallback(async (orderCode: string) => {
-    const res = await fetch(`/api/orders/${encodeURIComponent(orderCode)}/unlock`, {
-      method: "POST",
-      cache: "no-store",
-    });
+    const res = await fetch(
+      `/api/orders/${encodeURIComponent(orderCode)}/unlock`,
+      {
+        method: "POST",
+        cache: "no-store",
+      }
+    );
     if (!res.ok) {
       return false;
     }
@@ -175,6 +188,10 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
       setErrorMsg(null);
       setErrorStatus(null);
       setUtrFeedback(null);
+      setSubmittedUtr(null);
+      setRejectionReason(null);
+      setUtrInput("");
+      setUtrOpen(false);
 
       try {
         const payload = await requestCheckoutSession(link.slug, forceFallback);
@@ -190,7 +207,9 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
           window.sessionStorage.removeItem(storageKey);
         }
         setSession(null);
-        setErrorStatus(err instanceof CheckoutRequestError ? err.httpStatus : null);
+        setErrorStatus(
+          err instanceof CheckoutRequestError ? err.httpStatus : null
+        );
         setErrorMsg(
           err instanceof Error
             ? err.message
@@ -217,7 +236,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
               saved.expires_at &&
               new Date(saved.expires_at).getTime() > Date.now() + 10000;
 
-            if (saved.order_code && notExpired) {
+            if (saved.order_code) {
               const statusRes = await fetch(
                 `/api/orders/${encodeURIComponent(saved.order_code)}`,
                 { cache: "no-store" }
@@ -225,17 +244,44 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
               if (statusRes.ok) {
                 const statusData = await statusRes.json();
                 if (cancelled) return;
+
                 if (statusData.status === "PAID") {
                   setSession(saved);
                   const ok = await fetchUnlockPayload(saved.order_code);
                   if (ok || cancelled) return;
                 } else if (
                   statusData.status === "PENDING" &&
+                  statusData.verifying
+                ) {
+                  setSession(saved);
+                  setSimulatorEnabled(saved.mode === "DEV_FALLBACK");
+                  setSubmittedUtr(
+                    typeof statusData.utr === "string" ? statusData.utr : null
+                  );
+                  setPhase("VERIFYING");
+                  return;
+                } else if (statusData.status === "REJECTED" && notExpired) {
+                  setSession(saved);
+                  setSimulatorEnabled(saved.mode === "DEV_FALLBACK");
+                  setSubmittedUtr(
+                    typeof statusData.utr === "string" ? statusData.utr : null
+                  );
+                  setRejectionReason(
+                    typeof statusData.rejection_reason === "string"
+                      ? statusData.rejection_reason
+                      : null
+                  );
+                  setUtrOpen(true);
+                  setPhase("REJECTED");
+                  return;
+                } else if (
+                  statusData.status === "PENDING" &&
+                  notExpired &&
                   saved.mode === "AVIGHNALINK_LIVE"
                 ) {
                   setSession(saved);
                   setSimulatorEnabled(false);
-                  setPhase(statusData.verifying ? "VERIFYING" : "LOCKED");
+                  setPhase("LOCKED");
                   return;
                 }
               }
@@ -259,13 +305,23 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
   // Countdown timer synced to session.expires_at
   useEffect(() => {
-    if (!session?.expires_at || phase === "UNLOCKED") return;
+    if (
+      !session?.expires_at ||
+      phase === "UNLOCKED" ||
+      phase === "EXPIRED" ||
+      phase === "FAILED"
+    ) {
+      return;
+    }
 
     function updateTimer() {
       const ms = new Date(session!.expires_at).getTime() - Date.now();
       if (!Number.isFinite(ms)) return;
       const secs = Math.max(0, Math.floor(ms / 1000));
       setSecondsLeft(secs);
+      if (secs === 0 && (phase === "LOCKED" || phase === "REJECTED")) {
+        setPhase("EXPIRED");
+      }
     }
 
     updateTimer();
@@ -273,11 +329,11 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
     return () => window.clearInterval(timer);
   }, [phase, session]);
 
-  // Live status poller while LOCKED or VERIFYING
+  // Live status poller while LOCKED, VERIFYING, or REJECTED
   useEffect(() => {
     if (
       !session?.order_code ||
-      (phase !== "LOCKED" && phase !== "VERIFYING")
+      (phase !== "LOCKED" && phase !== "VERIFYING" && phase !== "REJECTED")
     ) {
       return;
     }
@@ -294,9 +350,31 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
         if (data.status === "PAID") {
           await fetchUnlockPayload(session.order_code);
+        } else if (data.status === "EXPIRED") {
+          setPhase("EXPIRED");
         } else if (data.status === "FAILED") {
+          setErrorMsg(
+            typeof data.rejection_reason === "string"
+              ? data.rejection_reason
+              : "This payment session could not be verified."
+          );
           setPhase("FAILED");
+        } else if (data.status === "REJECTED") {
+          setRejectionReason(
+            typeof data.rejection_reason === "string"
+              ? data.rejection_reason
+              : null
+          );
+          if (typeof data.utr === "string" && data.utr) {
+            setSubmittedUtr(data.utr);
+          }
+          setUtrOpen(true);
+          setPhase("REJECTED");
         } else if (data.verifying) {
+          if (typeof data.utr === "string" && data.utr) {
+            setSubmittedUtr(data.utr);
+          }
+          setRejectionReason(null);
           setPhase("VERIFYING");
         }
       } catch {
@@ -337,12 +415,19 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 410) {
+          setPhase("EXPIRED");
+          return;
+        }
         setUtrFeedback({
           type: "error",
           text: data.message || "Could not verify UTR.",
         });
         return;
       }
+
+      setSubmittedUtr(cleaned);
+      setRejectionReason(null);
 
       if (data.status === "PAID") {
         setPhase("VERIFYING");
@@ -353,7 +438,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
           type: "info",
           text:
             data.message ||
-            "UTR submitted. Waiting for AvighnaLink bank confirmation...",
+            "UTR submitted. Waiting for seller confirmation...",
         });
       }
     } catch {
@@ -503,10 +588,14 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5 text-xs text-[#71717A]">
               <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span className="font-mono-tabular">{link.destination_domain}</span>
+              <span className="font-mono-tabular">
+                {link.destination_domain}
+              </span>
             </div>
           </div>
         </div>
+
+        <PlgFooter />
       </div>
     );
   }
@@ -517,6 +606,10 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
       : link.trust_score >= 45
       ? "border-amber-500/25 bg-amber-500/10 text-[#F59E0B]"
       : "border-red-500/30 bg-red-500/10 text-red-400";
+
+  const isSessionExpired =
+    phase === "EXPIRED" ||
+    (secondsLeft === 0 && (phase === "LOCKED" || phase === "REJECTED"));
 
   return (
     <>
@@ -532,13 +625,24 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   className={`flex h-8 w-8 items-center justify-center rounded-lg border ${
                     phase === "UNLOCKED"
                       ? "border-emerald-500/30 bg-emerald-500/10 text-[#10B981]"
+                      : phase === "REJECTED"
+                      ? "border-amber-500/30 bg-amber-500/10 text-[#F59E0B]"
+                      : isSessionExpired || phase === "FAILED"
+                      ? "border-red-500/30 bg-red-500/10 text-red-400"
                       : "border-white/[0.08] bg-[#18181B] text-[#A1A1AA]"
                   }`}
                 >
                   {phase === "UNLOCKED" ? (
                     <Unlock className="h-4 w-4" strokeWidth={1.5} />
                   ) : phase === "VERIFYING" || phase === "INITIALIZING" ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-[#10B981]" strokeWidth={1.5} />
+                    <Loader2
+                      className="h-4 w-4 animate-spin text-[#10B981]"
+                      strokeWidth={1.5}
+                    />
+                  ) : phase === "REJECTED" ? (
+                    <AlertTriangle className="h-4 w-4" strokeWidth={1.5} />
+                  ) : isSessionExpired || phase === "FAILED" ? (
+                    <Clock className="h-4 w-4" strokeWidth={1.5} />
                   ) : (
                     <Lock className="h-4 w-4" strokeWidth={1.5} />
                   )}
@@ -558,8 +662,10 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   phase === "UNLOCKED"
                     ? "border-emerald-500/30 bg-emerald-500/10 text-[#10B981]"
                     : phase === "VERIFYING"
-                    ? "border-white/[0.16] bg-[#18181B] text-[#FAFAFA]"
-                    : phase === "FAILED"
+                    ? "border-emerald-500/25 bg-emerald-500/10 text-[#FAFAFA]"
+                    : phase === "REJECTED"
+                    ? "border-amber-500/30 bg-amber-500/10 text-[#F59E0B]"
+                    : isSessionExpired || phase === "FAILED"
                     ? "border-red-500/30 bg-red-500/10 text-red-400"
                     : "border-white/[0.08] bg-[#18181B] text-[#A1A1AA]"
                 }`}
@@ -570,7 +676,9 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                       ? "bg-[#10B981]"
                       : phase === "VERIFYING"
                       ? "animate-pulse bg-[#10B981]"
-                      : phase === "FAILED"
+                      : phase === "REJECTED"
+                      ? "bg-[#F59E0B]"
+                      : isSessionExpired || phase === "FAILED"
                       ? "bg-red-400"
                       : "bg-[#71717A]"
                   }`}
@@ -579,14 +687,21 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   ? "INIT"
                   : phase === "UNLOCKED"
                   ? "PAID"
+                  : isSessionExpired
+                  ? "EXPIRED"
                   : phase}
               </span>
             </div>
 
             {/* Main Card Content */}
-            <div className="p-6 space-y-5">
+            <div className="space-y-5 p-6">
               {/* Title + Description */}
               <div className="space-y-1.5">
+                {session?.payee_name && (
+                  <div className="font-mono-tabular text-[11px] text-[#71717A]">
+                    Seller · {session.payee_name}
+                  </div>
+                )}
                 <h1 className="font-display text-xl font-semibold tracking-[-0.03em] text-[#FAFAFA]">
                   {link.title}
                 </h1>
@@ -600,13 +715,16 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
               {/* Masked Destination Pill */}
               <div className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5">
                 <div className="flex items-center gap-2 text-xs text-[#A1A1AA]">
-                  <Globe className="h-3.5 w-3.5 text-[#71717A]" strokeWidth={1.5} />
+                  <Globe
+                    className="h-3.5 w-3.5 text-[#71717A]"
+                    strokeWidth={1.5}
+                  />
                   <span className="font-mono-tabular">
                     {phase === "UNLOCKED" ? "Unlocked" : "Locked"} ·{" "}
                     {link.destination_domain}
                   </span>
                 </div>
-                {phase !== "UNLOCKED" && (
+                {phase !== "UNLOCKED" && !isSessionExpired && (
                   <span className="inline-flex items-center gap-1 font-mono-tabular text-[11px] text-[#71717A]">
                     <Clock className="h-3 w-3" strokeWidth={1.5} />
                     {formatCountdown(secondsLeft)}
@@ -673,7 +791,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                 </div>
               </div>
 
-              {/* Error Banner (non-FAILED transient errors such as simulator failure) */}
+              {/* Error Banner (non-FAILED transient errors) */}
               {errorMsg && phase !== "FAILED" && (
                 <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
                   <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
@@ -694,8 +812,177 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                 </div>
               )}
 
-              {/* Phase: LOCKED or VERIFYING */}
-              {(phase === "LOCKED" || phase === "VERIFYING") && session && (
+              {/* Phase: EXPIRED (QR and UPI Pay buttons hidden completely) */}
+              {isSessionExpired && (
+                <div className="space-y-4 rounded-xl border border-white/[0.08] bg-[#18181B] p-5 text-center">
+                  <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-red-500/30 bg-red-500/10 text-red-400">
+                    <Clock className="h-5 w-5" strokeWidth={1.5} />
+                  </div>
+                  <div className="space-y-1">
+                    <h2 className="font-display text-base font-semibold tracking-[-0.02em] text-[#FAFAFA]">
+                      Payment Session Expired
+                    </h2>
+                    <p className="text-xs leading-relaxed text-[#A1A1AA]">
+                      For your safety, QR and UPI links are disabled once the
+                      timer reaches 00:00. Generate a new QR code to continue.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => startFreshCheckout(simulatorEnabled)}
+                    className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#10B981] text-sm font-semibold text-[#09090B] transition-all duration-150 hover:bg-[#059669] active:scale-[0.98]"
+                  >
+                    <RefreshCw className="h-4 w-4" strokeWidth={1.5} />
+                    <span>Session Expired — Generate New QR</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Phase: VERIFYING (Replaces QR and UPI Pay buttons with waiting card) */}
+              {!isSessionExpired && phase === "VERIFYING" && session && (
+                <div className="space-y-4 rounded-xl border border-emerald-500/25 bg-[#18181B] p-5">
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-[#10B981]">
+                      <Loader2
+                        className="h-4 w-4 animate-spin"
+                        strokeWidth={1.5}
+                      />
+                    </span>
+                    <div className="space-y-1">
+                      <h2 className="font-display text-sm font-semibold tracking-[-0.02em] text-[#FAFAFA]">
+                        Waiting for seller 1-tap approval — unlocks
+                        automatically
+                      </h2>
+                      <p className="text-xs leading-relaxed text-[#A1A1AA]">
+                        Live status sync checks every 2.5 seconds. Keep this tab
+                        open to reveal your destination link immediately.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#09090B] p-3.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#71717A]">Submitted UTR</span>
+                      <span className="font-mono-tabular font-medium text-[#FAFAFA]">
+                        {submittedUtr || utrInput || "PENDING MATCH"}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#71717A]">Payable Amount</span>
+                      <span className="font-mono-tabular text-[#10B981]">
+                        {formatInrFromPaise(displayPayablePaise)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#71717A]">Order Reference</span>
+                      <span className="font-mono-tabular text-[#A1A1AA]">
+                        {session.order_code}
+                      </span>
+                    </div>
+                  </div>
+
+                  {utrFeedback && (
+                    <p
+                      className={`text-xs ${
+                        utrFeedback.type === "error"
+                          ? "text-red-400"
+                          : "text-[#10B981]"
+                      }`}
+                    >
+                      {utrFeedback.text}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Phase: REJECTED (Clear retry banner + re-enabled 12-digit UTR resubmission) */}
+              {!isSessionExpired && phase === "REJECTED" && session && (
+                <div className="space-y-4">
+                  <div className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-[#F59E0B]"
+                        strokeWidth={1.5}
+                      />
+                      <div className="space-y-1">
+                        <div className="text-xs font-semibold text-amber-200">
+                          UTR Verification Rejected
+                        </div>
+                        <p className="text-xs leading-relaxed text-amber-200/90">
+                          {rejectionReason ||
+                            "Seller couldn't match that UTR — verify in your UPI app and try again."}
+                        </p>
+                        {submittedUtr && (
+                          <div className="pt-1 font-mono-tabular text-[11px] text-amber-300/80">
+                            Previous UTR: {submittedUtr}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleSubmitUtr} className="space-y-2.5">
+                    <label
+                      htmlFor="retry-utr-input"
+                      className="block text-xs font-medium text-[#A1A1AA]"
+                    >
+                      Re-enter 12-digit UPI UTR / Reference Number
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        id="retry-utr-input"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={12}
+                        value={utrInput}
+                        onChange={(e) =>
+                          setUtrInput(e.target.value.replace(/\D/g, ""))
+                        }
+                        placeholder="12-digit UTR (e.g. 412345678901)"
+                        className="h-11 min-w-0 flex-1 rounded-xl border border-white/[0.12] bg-[#18181B] px-3 font-mono-tabular text-xs text-[#FAFAFA] placeholder-[#71717A] outline-none focus:border-[#10B981]/60"
+                      />
+                      <button
+                        type="submit"
+                        disabled={utrSubmitting}
+                        className="inline-flex h-11 shrink-0 items-center justify-center rounded-xl bg-[#10B981] px-4 text-xs font-semibold text-[#09090B] transition-all hover:bg-[#059669] active:scale-[0.98] disabled:opacity-50"
+                      >
+                        {utrSubmitting ? (
+                          <Loader2
+                            className="h-4 w-4 animate-spin"
+                            strokeWidth={1.5}
+                          />
+                        ) : (
+                          "Retry UTR"
+                        )}
+                      </button>
+                    </div>
+
+                    {utrFeedback && (
+                      <p
+                        className={`text-xs ${
+                          utrFeedback.type === "error"
+                            ? "text-red-400"
+                            : "text-[#10B981]"
+                        }`}
+                      >
+                        {utrFeedback.text}
+                      </p>
+                    )}
+                  </form>
+
+                  <button
+                    type="button"
+                    onClick={() => startFreshCheckout(simulatorEnabled)}
+                    className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] text-xs font-medium text-[#A1A1AA] transition-all hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Generate New QR Session</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Phase: LOCKED */}
+              {!isSessionExpired && phase === "LOCKED" && session && (
                 <div className="space-y-4">
                   {/* QR Well */}
                   <div className="flex flex-col items-center rounded-xl border border-white/[0.08] bg-[#18181B] p-5">
@@ -712,27 +999,13 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                       />
                     </div>
                     <div className="mt-3 flex items-center gap-2 text-xs text-[#A1A1AA]">
-                      {phase === "VERIFYING" ? (
-                        <>
-                          <Loader2
-                            className="h-3.5 w-3.5 animate-spin text-[#10B981]"
-                            strokeWidth={1.5}
-                          />
-                          <span className="text-[#FAFAFA]">
-                            Verifying UPI credit...
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#10B981]" />
-                          <span>
-                            Scan &amp; pay exact{" "}
-                            <strong className="font-mono-tabular font-semibold text-[#FAFAFA]">
-                              {formatInrFromPaise(displayPayablePaise)}
-                            </strong>
-                          </span>
-                        </>
-                      )}
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-[#10B981]" />
+                      <span>
+                        Scan &amp; pay exact{" "}
+                        <strong className="font-mono-tabular font-semibold text-[#FAFAFA]">
+                          {formatInrFromPaise(displayPayablePaise)}
+                        </strong>
+                      </span>
                     </div>
                     <div className="mt-1 font-mono-tabular text-[11px] text-[#71717A]">
                       VPA: {session.payee_vpa}
@@ -785,12 +1058,18 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                     >
                       {qrSaved ? (
                         <>
-                          <Check className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+                          <Check
+                            className="h-3.5 w-3.5 text-[#10B981]"
+                            strokeWidth={1.5}
+                          />
                           <span>Saved</span>
                         </>
                       ) : (
                         <>
-                          <Download className="h-3.5 w-3.5 opacity-80" strokeWidth={1.5} />
+                          <Download
+                            className="h-3.5 w-3.5 opacity-80"
+                            strokeWidth={1.5}
+                          />
                           <span>Save QR</span>
                         </>
                       )}
@@ -811,18 +1090,6 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                     />
                   </div>
 
-                  {/* Session Expired Refresh */}
-                  {secondsLeft === 0 && (
-                    <button
-                      type="button"
-                      onClick={() => startFreshCheckout(simulatorEnabled)}
-                      className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.16] bg-[#18181B] text-xs font-medium text-[#FAFAFA] transition-all active:scale-[0.98]"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      <span>Session Expired — Generate New QR</span>
-                    </button>
-                  )}
-
                   {/* Collapsible 12-Digit UTR Fallback */}
                   <div className="border-t border-white/[0.08] pt-3">
                     <button
@@ -839,7 +1106,10 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                     </button>
 
                     {utrOpen && (
-                      <form onSubmit={handleSubmitUtr} className="mt-3 space-y-2.5">
+                      <form
+                        onSubmit={handleSubmitUtr}
+                        className="mt-3 space-y-2.5"
+                      >
                         <div className="flex gap-2">
                           <input
                             type="text"
@@ -889,7 +1159,10 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
               {phase === "FAILED" && (
                 <div className="space-y-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-center">
                   <div className="flex items-center justify-center gap-2 font-mono-tabular text-[11px] font-medium text-red-300">
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                    <AlertCircle
+                      className="h-3.5 w-3.5 shrink-0"
+                      strokeWidth={1.5}
+                    />
                     <span>
                       {errorStatus
                         ? `AvighnaLink Live Error (HTTP ${errorStatus})`
@@ -898,7 +1171,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   </div>
                   <p className="break-words font-mono-tabular text-xs leading-relaxed text-red-200/90">
                     {errorMsg ||
-                      "This payment session expired or could not be initialized."}
+                      "This payment session could not be initialized."}
                   </p>
                   <button
                     type="button"
@@ -975,53 +1248,61 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
         {phase !== "UNLOCKED" &&
           session &&
           (session.mode === "DEV_FALLBACK" || session.dev_fallback_allowed) && (
-          <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#111113] px-4 py-3">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-xs text-[#A1A1AA]">
-                <Terminal className="h-3.5 w-3.5 text-[#71717A]" strokeWidth={1.5} />
-                <span>
-                  {session.mode === "DEV_FALLBACK"
-                    ? "Dev Fallback Simulator"
-                    : "AvighnaLink Live"}
-                </span>
+            <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#111113] px-4 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-[#A1A1AA]">
+                  <Terminal
+                    className="h-3.5 w-3.5 text-[#71717A]"
+                    strokeWidth={1.5}
+                  />
+                  <span>
+                    {session.mode === "DEV_FALLBACK"
+                      ? "Dev Fallback Simulator"
+                      : "AvighnaLink Live"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleDevSimulator}
+                  className="font-mono-tabular text-[11px] text-[#71717A] underline decoration-white/20 underline-offset-4 hover:text-[#FAFAFA]"
+                >
+                  {simulatorEnabled ? "Use Live Rail" : "Enable Dev Simulator"}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={handleToggleDevSimulator}
-                className="font-mono-tabular text-[11px] text-[#71717A] underline decoration-white/20 underline-offset-4 hover:text-[#FAFAFA]"
-              >
-                {simulatorEnabled ? "Use Live Rail" : "Enable Dev Simulator"}
-              </button>
+
+              {session.fallback_reason && (
+                <p className="mt-1.5 text-[11px] text-[#71717A]">
+                  {session.fallback_reason}
+                </p>
+              )}
+
+              {(session.mode === "DEV_FALLBACK" || simulatorEnabled) && (
+                <button
+                  type="button"
+                  disabled={simulating}
+                  onClick={handleSimulatePayment}
+                  className="mt-3 flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-xs font-medium text-[#10B981] transition-all duration-150 hover:bg-emerald-500/15 active:scale-[0.98] disabled:opacity-50"
+                >
+                  {simulating ? (
+                    <>
+                      <Loader2
+                        className="h-3.5 w-3.5 animate-spin"
+                        strokeWidth={1.5}
+                      />
+                      <span>Simulating Bank Credit...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      <span>Simulate Instant UPI Payment</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
+          )}
 
-            {session.fallback_reason && (
-              <p className="mt-1.5 text-[11px] text-[#71717A]">
-                {session.fallback_reason}
-              </p>
-            )}
-
-            {(session.mode === "DEV_FALLBACK" || simulatorEnabled) && (
-              <button
-                type="button"
-                disabled={simulating}
-                onClick={handleSimulatePayment}
-                className="mt-3 flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-xs font-medium text-[#10B981] transition-all duration-150 hover:bg-emerald-500/15 active:scale-[0.98] disabled:opacity-50"
-              >
-                {simulating ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
-                    <span>Simulating Bank Credit...</span>
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    <span>Simulate Instant UPI Payment</span>
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-        )}
+        <PlgFooter />
       </div>
 
       {/* CRITICAL: Copy-and-Redirect Precaution Modal upon PAID */}
@@ -1054,7 +1335,8 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   Vault Unlocked
                 </h2>
                 <p className="text-xs text-[#A1A1AA]">
-                  {link.title} · {formatInrFromPaise(unlocked.total_paid_paise)}
+                  {link.title} ·{" "}
+                  {formatInrFromPaise(unlocked.total_paid_paise)}
                 </p>
               </div>
 
@@ -1065,9 +1347,9 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   strokeWidth={1.5}
                 />
                 <p className="text-xs leading-relaxed text-amber-200">
-                  Copy this link before opening — some apps open links in temporary
-                  in-app browsers. Bookmark your permanent receipt below so you never
-                  lose access.
+                  Copy this link before opening — some apps open links in
+                  temporary in-app browsers. Bookmark your permanent receipt
+                  below so you never lose access.
                 </p>
               </div>
 
@@ -1080,7 +1362,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                       {unlocked.destination_domain}
                     </span>
                   </div>
-                  <p className="break-all font-mono-tabular text-xs sm:text-sm text-[#FAFAFA]">
+                  <p className="break-all font-mono-tabular text-xs text-[#FAFAFA] sm:text-sm">
                     {unlocked.target_url}
                   </p>
                 </div>
@@ -1141,6 +1423,9 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                 initialSubmittedAt={unlocked.feedback_submitted_at}
                 compact={true}
               />
+
+              {/* 5. Compact PLG Footer */}
+              <PlgFooter compact />
             </div>
           </div>
         </div>

@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { OrderStatus } from "@/types/vaultlink";
+import type { ApprovalMode, OrderStatus } from "@/types/vaultlink";
 
 const VPA_REGEX = /^[\w.\-]+@[\w.\-]+$/;
 const UUID_REGEX =
@@ -183,6 +183,11 @@ export interface CreateAvighnaLinkSessionParams {
   title: string;
   totalPayablePaise: number;
   sellerAvighnaLinkId: string;
+  payeeName?: string;
+  payeeVpa?: string;
+  approvalMode?: ApprovalMode;
+  onBehalfOf?: string | null;
+  telegramChatId?: string | null;
 }
 
 export interface AvighnaLinkSessionResult {
@@ -203,11 +208,12 @@ function buildFallbackSession(
   reason: string
 ): AvighnaLinkSessionResult {
   const sessionId = `avl_sim_${crypto.randomBytes(6).toString("hex")}`;
-  const cleanSeller = params.sellerAvighnaLinkId.trim();
-  const payeeVpa = VPA_REGEX.test(cleanSeller)
-    ? cleanSeller.toLowerCase()
-    : `${cleanSeller.replace(/[^a-zA-Z0-9._-]/g, "").toLowerCase() || "vaultseller"}@okaxis`;
-  const payeeName = "VaultLink Escrow";
+  const rawPayee = (params.payeeVpa || params.sellerAvighnaLinkId).trim();
+  const payeeVpa = VPA_REGEX.test(rawPayee)
+    ? rawPayee.toLowerCase()
+    : `${rawPayee.replace(/[^a-zA-Z0-9._-]/g, "").toLowerCase() || "vaultseller"}@okaxis`;
+  const payeeName =
+    params.payeeName?.trim() || params.title.trim().slice(0, 32) || "VaultLink";
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
   const intentUris = buildUPIIntentURIs({
     pa: payeeVpa,
@@ -284,29 +290,45 @@ export async function createAvighnaLinkSession(
 
   const sellerId = params.sellerAvighnaLinkId.trim();
   const endpoint = `${baseUrl}/api/v1/orders`;
+  const resolvedPayeeName =
+    params.payeeName?.trim() || params.title.trim().slice(0, 32) || "VaultLink";
+  const resolvedApprovalMode =
+    params.approvalMode === "MANUAL" ? "merchant" : "gateway";
 
   // Verified against AvighnaLink CreateOrderSchema: `mode: "DIRECT"` produces `order_kind: "STANDARD"`.
   // Automatic retry with `mode: "STANDARD"` is included if an upstream instance expects `"STANDARD"`.
   const basePayload: Record<string, unknown> = {
     amount_paise: params.totalPayablePaise,
-    payee_name: "VaultLink Seller",
+    payee_name: resolvedPayeeName,
     mode: "DIRECT",
-    approval_mode: "gateway",
+    approval_mode: resolvedApprovalMode,
     expires_in_seconds: 300,
     metadata: {
-      source: "vaultlink_v01",
+      source: "vaultlink_v11",
       order_code: params.orderCode,
+      vault_order_code: params.orderCode,
       slug: params.slug,
+      vault_slug: params.slug,
       seller_avighnalink_id: sellerId,
+      ...(params.telegramChatId?.trim()
+        ? { telegram_chat_id: params.telegramChatId.trim() }
+        : {}),
     },
   };
 
-  if (VPA_REGEX.test(sellerId)) {
+  const candidateVpa = (params.payeeVpa || "").trim();
+  if (candidateVpa && VPA_REGEX.test(candidateVpa)) {
+    basePayload.payee_vpa = candidateVpa.toLowerCase();
+  } else if (VPA_REGEX.test(sellerId)) {
     basePayload.payee_vpa = sellerId.toLowerCase();
   } else if (UUID_REGEX.test(sellerId)) {
     basePayload.on_behalf_of = sellerId;
   } else {
     basePayload.vault_account_id = sellerId;
+  }
+
+  if (params.onBehalfOf && UUID_REGEX.test(params.onBehalfOf.trim())) {
+    basePayload.on_behalf_of = params.onBehalfOf.trim();
   }
 
   try {
@@ -411,7 +433,7 @@ export async function createAvighnaLinkSession(
       order.payee_vpa || payeeObj.vpa || (basePayload.payee_vpa as string) || "merchant@okaxis"
     );
     const payeeName = String(
-      order.payee_name || payeeObj.name || "VaultLink Seller"
+      order.payee_name || payeeObj.name || resolvedPayeeName
     );
 
     const rawIntent =
@@ -472,6 +494,7 @@ export interface AvighnaLinkStatusResult {
   raw_status: string;
   utr: string | null;
   verifying: boolean;
+  rejection_reason: string | null;
 }
 
 export function mapAvighnaStatus(raw: string): {
@@ -496,11 +519,13 @@ export function mapAvighnaStatus(raw: string): {
   ) {
     return { status: "PENDING", verifying: true };
   }
-  if (
-    normalized === "FAILED" ||
-    normalized === "EXPIRED" ||
-    normalized === "REJECTED"
-  ) {
+  if (normalized === "REJECTED") {
+    return { status: "REJECTED", verifying: false };
+  }
+  if (normalized === "EXPIRED") {
+    return { status: "EXPIRED", verifying: false };
+  }
+  if (normalized === "FAILED") {
     return { status: "FAILED", verifying: false };
   }
   return { status: "PENDING", verifying: false };
@@ -547,12 +572,16 @@ export async function fetchAvighnaLinkSessionStatus(
     const utr = (order.real_utr || order.utr || order.utr_number || null) as
       | string
       | null;
+    const rejectionReason = (order.rejection_reason ||
+      order.reason ||
+      null) as string | null;
 
     return {
       status: mapped.status,
       raw_status: rawStatus,
       utr,
       verifying: mapped.verifying,
+      rejection_reason: rejectionReason,
     };
   } catch (err) {
     console.warn(

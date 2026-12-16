@@ -12,68 +12,98 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function POST(request: NextRequest) {
-  // Read raw body BEFORE parsing JSON so HMAC verification matches byte-for-byte
-  const rawBody = await request.text();
-  const signature =
-    request.headers.get("x-avighnalink-signature") ||
-    request.headers.get("x-webhook-signature") ||
-    request.headers.get("x-signature") ||
-    request.headers.get("x-avighna-signature");
+export async function POST(req: NextRequest) {
+  const rawBody = await req.text();
+  const signatureHeader =
+    req.headers.get("x-avighnalink-signature") ||
+    req.headers.get("x-webhook-signature") ||
+    req.headers.get("x-signature") ||
+    req.headers.get("x-avighna-signature");
 
-  const sigCheck = verifyAvighnaLinkWebhookSignature(rawBody, signature);
+  const sigCheck = verifyAvighnaLinkWebhookSignature(rawBody, signatureHeader);
   if (!sigCheck.valid) {
     return NextResponse.json(
-      { error: "Unauthorized", message: sigCheck.reason || "Invalid signature" },
+      {
+        error: "InvalidSignature",
+        message: sigCheck.reason || "Webhook signature invalid",
+      },
       { status: 401 }
     );
   }
 
-  let payload: Record<string, unknown>;
+  let rawPayload: Record<string, unknown> = {};
   try {
-    payload = JSON.parse(rawBody) as Record<string, unknown>;
+    rawPayload = rawBody
+      ? (JSON.parse(rawBody) as Record<string, unknown>)
+      : {};
   } catch {
     return NextResponse.json(
-      { error: "InvalidJSON", message: "Invalid JSON payload" },
+      { error: "InvalidPayload", message: "Invalid JSON webhook payload" },
       { status: 400 }
     );
   }
 
+  // Unwrap optional { order: ... } or { data: ... } envelope while checking top-level fields
+  const inner =
+    (rawPayload.order && typeof rawPayload.order === "object"
+      ? (rawPayload.order as Record<string, unknown>)
+      : rawPayload.data && typeof rawPayload.data === "object"
+      ? (rawPayload.data as Record<string, unknown>)
+      : null) || rawPayload;
+
   const metadata =
-    payload?.metadata && typeof payload.metadata === "object"
-      ? (payload.metadata as Record<string, unknown>)
+    ((inner.metadata || rawPayload.metadata) as Record<string, unknown> | undefined) ||
+    {};
+
+  const orderCodeFromMeta =
+    typeof metadata.vault_order_code === "string"
+      ? metadata.vault_order_code
+      : typeof metadata.order_code === "string"
+      ? metadata.order_code
       : null;
 
-  const metadataOrderCode =
-    typeof metadata?.order_code === "string" ? metadata.order_code : null;
-  const sessionId =
-    typeof payload?.order_id === "string"
-      ? payload.order_id
-      : typeof payload?.id === "string"
-      ? payload.id
+  const avighnaOrderId =
+    typeof inner.order_id === "string"
+      ? inner.order_id
+      : typeof inner.id === "string"
+      ? inner.id
+      : typeof rawPayload.order_id === "string"
+      ? rawPayload.order_id
       : null;
 
-  let order = metadataOrderCode
-    ? await getVaultOrderByCode(metadataOrderCode)
+  let order = orderCodeFromMeta
+    ? await getVaultOrderByCode(orderCodeFromMeta)
     : null;
-  if (!order && sessionId) {
-    order = await getVaultOrderBySessionId(sessionId);
+  if (!order && avighnaOrderId) {
+    order = await getVaultOrderBySessionId(avighnaOrderId);
   }
 
   if (!order) {
     return NextResponse.json(
-      { error: "OrderNotFound", message: "Matching VaultLink order not found" },
-      { status: 404 }
+      { ok: true, ignored: true, message: "Matching VaultLink order not found" },
+      { status: 202 }
     );
   }
 
-  const eventName = String(payload?.event || "").toLowerCase();
-  const rawStatus = String(payload?.status || "");
+  const eventName = String(
+    rawPayload.event || inner.event || ""
+  ).toLowerCase();
+  const rawStatus = String(inner.status || rawPayload.status || "");
   const mappedStatus = rawStatus ? mapAvighnaStatus(rawStatus) : null;
   const utr =
-    (typeof payload?.real_utr === "string" && payload.real_utr) ||
-    (typeof payload?.utr === "string" && payload.utr) ||
+    (typeof inner.real_utr === "string" && inner.real_utr) ||
+    (typeof inner.utr === "string" && inner.utr) ||
+    (typeof rawPayload.real_utr === "string" && rawPayload.real_utr) ||
+    (typeof rawPayload.utr === "string" && rawPayload.utr) ||
     order.utr;
+  const rejectionReason =
+    (typeof inner.rejection_reason === "string" &&
+      inner.rejection_reason.trim()) ||
+    (typeof rawPayload.rejection_reason === "string" &&
+      rawPayload.rejection_reason.trim()) ||
+    (typeof inner.reason === "string" && inner.reason.trim()) ||
+    (typeof rawPayload.reason === "string" && rawPayload.reason.trim()) ||
+    null;
 
   const isPaidWebhook =
     eventName === "payment.captured" ||
@@ -88,6 +118,8 @@ export async function POST(request: NextRequest) {
       orderCode: order.order_code,
       status: "PAID",
       utr: utr || null,
+      rawUpstreamStatus: rawStatus || eventName.toUpperCase(),
+      rejectionReason: null,
     });
     return NextResponse.json({
       ok: true,
@@ -97,23 +129,67 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  if (mappedStatus?.status === "FAILED") {
-    await updateVaultOrderStatus({
+  const isRejectedWebhook =
+    eventName === "payment.rejected" || mappedStatus?.status === "REJECTED";
+
+  if (isRejectedWebhook) {
+    const updated = await updateVaultOrderStatus({
       orderCode: order.order_code,
-      status: "FAILED",
+      status: "REJECTED",
+      rawUpstreamStatus: rawStatus || "REJECTED",
+      rejectionReason:
+        rejectionReason ||
+        "Seller could not verify this UTR in bank statements.",
     });
     return NextResponse.json({
       ok: true,
       order_code: order.order_code,
-      status: "FAILED",
+      status: updated?.status || "REJECTED",
+      rejection_reason: updated?.rejection_reason ?? rejectionReason,
     });
   }
 
-  if (utr && !order.utr) {
+  const isExpiredWebhook =
+    eventName === "payment.expired" ||
+    eventName === "order.expired" ||
+    mappedStatus?.status === "EXPIRED";
+
+  if (isExpiredWebhook) {
+    const updated = await updateVaultOrderStatus({
+      orderCode: order.order_code,
+      status: "EXPIRED",
+      rawUpstreamStatus: rawStatus || "EXPIRED",
+    });
+    return NextResponse.json({
+      ok: true,
+      order_code: order.order_code,
+      status: updated?.status || "EXPIRED",
+    });
+  }
+
+  const isFailedWebhook =
+    eventName === "payment.failed" || mappedStatus?.status === "FAILED";
+
+  if (isFailedWebhook) {
+    const updated = await updateVaultOrderStatus({
+      orderCode: order.order_code,
+      status: "FAILED",
+      rawUpstreamStatus: rawStatus || "FAILED",
+      rejectionReason,
+    });
+    return NextResponse.json({
+      ok: true,
+      order_code: order.order_code,
+      status: updated?.status || "FAILED",
+    });
+  }
+
+  if (utr || rawStatus) {
     await updateVaultOrderStatus({
       orderCode: order.order_code,
       status: order.status,
-      utr,
+      utr: utr || undefined,
+      rawUpstreamStatus: rawStatus || undefined,
     });
   }
 

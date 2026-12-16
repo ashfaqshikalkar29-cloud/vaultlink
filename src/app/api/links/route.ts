@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAuthenticatedSellerContext } from "@/lib/auth";
 import { createVaultLink } from "@/lib/db";
 import {
   DEFAULT_PLATFORM_FEE_BPS,
@@ -7,12 +8,35 @@ import {
   validateHttpsTargetUrl,
 } from "@/lib/pricing";
 import { verifyLiveDestinationUrl } from "@/lib/urlCheck";
+import type { ApprovalMode } from "@/types/vaultlink";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
+    const { user, seller } = await getAuthenticatedSellerContext();
+    if (!user) {
+      return NextResponse.json(
+        {
+          error: "Unauthorized",
+          message: "Sign in before creating a VaultLink.",
+        },
+        { status: 401 }
+      );
+    }
+
+    if (!seller) {
+      return NextResponse.json(
+        {
+          error: "SellerSetupRequired",
+          message:
+            "Complete your UPI payout setup before creating a VaultLink.",
+        },
+        { status: 403 }
+      );
+    }
+
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return NextResponse.json(
@@ -75,13 +99,30 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const sellerId = String(body.seller_avighnalink_id || "").trim();
-    if (sellerId.length < 3 || sellerId.length > 120) {
+    const rawApprovalMode =
+      body.approval_mode !== undefined && body.approval_mode !== null
+        ? String(body.approval_mode).toUpperCase()
+        : seller.default_approval_mode;
+
+    if (rawApprovalMode !== "MANUAL" && rawApprovalMode !== "AUTO") {
       return NextResponse.json(
         {
           error: "ValidationError",
-          field: "seller_avighnalink_id",
-          message: "Enter a valid Seller AvighnaLink ID or UPI handle",
+          field: "approval_mode",
+          message: "Approval mode must be MANUAL or AUTO",
+        },
+        { status: 400 }
+      );
+    }
+    const approvalMode = rawApprovalMode as ApprovalMode;
+
+    if (approvalMode === "MANUAL" && !seller.telegram_chat_id) {
+      return NextResponse.json(
+        {
+          error: "TelegramRequired",
+          field: "approval_mode",
+          message:
+            "Add your numeric Telegram Chat ID in Payout Settings to use Manual 1-Tap approval.",
         },
         { status: 400 }
       );
@@ -107,7 +148,9 @@ export async function POST(req: NextRequest) {
       target_url: liveUrlCheck.normalizedUrl,
       price_paise: pricePaise,
       buyer_fee_enabled: Boolean(body.buyer_fee_enabled),
-      seller_avighnalink_id: sellerId,
+      seller_avighnalink_id: seller.upi_vpa,
+      seller_id: seller.id,
+      approval_mode: approvalMode,
       platform_fee_bps: DEFAULT_PLATFORM_FEE_BPS,
       url_status_code: liveUrlCheck.statusCode ?? 200,
       url_verified_at: liveUrlCheck.verifiedAt ?? new Date().toISOString(),

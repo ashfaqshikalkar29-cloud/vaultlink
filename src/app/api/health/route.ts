@@ -15,7 +15,7 @@ export async function GET() {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 6500);
     const res = await fetch(avighnaUrl, {
       method: "GET",
       cache: "no-store",

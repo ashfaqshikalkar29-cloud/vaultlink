@@ -1,10 +1,30 @@
-export type OrderStatus = "PENDING" | "PAID" | "FAILED";
+export type OrderStatus =
+  | "PENDING"
+  | "PAID"
+  | "REJECTED"
+  | "EXPIRED"
+  | "FAILED";
+
+export type ApprovalMode = "MANUAL" | "AUTO";
 export type FeedbackRating = "WORKED" | "REPORTED";
 export type FeedbackReason =
   | "DEAD_LINK"
   | "FAKE_OR_WRONG_ASSET"
   | "ACCESS_DENIED"
   | "OTHER";
+
+export interface VaultSellerRecord {
+  id: string;
+  user_id: string;
+  email: string | null;
+  display_name: string;
+  upi_vpa: string;
+  telegram_chat_id: string | null;
+  default_approval_mode: ApprovalMode;
+  avighnalink_app_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 /**
  * Full database record for `vault_links`.
@@ -20,6 +40,8 @@ export interface VaultLinkRecord {
   price_paise: number;
   buyer_fee_enabled: boolean;
   seller_avighnalink_id: string;
+  seller_id: string | null;
+  approval_mode: ApprovalMode;
   platform_fee_bps: number;
   is_active: boolean;
   is_frozen: boolean;
@@ -35,6 +57,7 @@ export interface VaultLinkRecord {
 
 /**
  * Safe public projection for `/[slug]` prior to payment.
+ * Strictly omits `target_url` and `telegram_chat_id`.
  */
 export interface PublicVaultLink {
   id: string;
@@ -45,6 +68,8 @@ export interface PublicVaultLink {
   price_paise: number;
   buyer_fee_enabled: boolean;
   seller_avighnalink_id: string;
+  seller_id: string | null;
+  approval_mode: ApprovalMode;
   platform_fee_bps: number;
   is_active: boolean;
   is_frozen: boolean;
@@ -67,6 +92,8 @@ export interface VaultOrderRecord {
   avighnalink_session_id: string | null;
   utr: string | null;
   status: OrderStatus;
+  raw_upstream_status: string | null;
+  rejection_reason: string | null;
   paid_at: string | null;
   delivered_target_url: string | null;
   feedback_rating: FeedbackRating | null;
@@ -104,7 +131,10 @@ export interface CheckoutSessionPayload {
   };
   payee_vpa: string;
   payee_name: string;
+  approval_mode: ApprovalMode;
   status: OrderStatus;
+  raw_upstream_status?: string | null;
+  rejection_reason?: string | null;
   expires_at: string;
   mode: "AVIGHNALINK_LIVE" | "DEV_FALLBACK";
   dev_fallback_allowed?: boolean;

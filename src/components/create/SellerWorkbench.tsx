@@ -10,10 +10,14 @@ import {
   Link2,
   Loader2,
   Lock,
+  MessageSquare,
   Plus,
   QrCode,
+  Settings2,
   ShieldCheck,
   Smartphone,
+  Wallet,
+  Zap,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import {
@@ -22,20 +26,60 @@ import {
   formatInrFromPaise,
   formatRupeesCompact,
   getConfiguredAppOrigin,
+  UPI_VPA_REGEX,
   validateHttpsTargetUrl,
 } from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
-import type { PublicVaultLink } from "@/types/vaultlink";
+import type {
+  ApprovalMode,
+  PublicVaultLink,
+  VaultSellerRecord,
+} from "@/types/vaultlink";
 
 const PRICE_PRESETS_RUPEES = [19, 49, 99, 199];
+const TELEGRAM_CHAT_ID_REGEX = /^-?\d{5,20}$/;
 
-export function SellerWorkbench() {
+interface SellerWorkbenchProps {
+  initialSeller: VaultSellerRecord | null;
+  userEmail: string;
+}
+
+export function SellerWorkbench({
+  initialSeller,
+  userEmail,
+}: SellerWorkbenchProps) {
+  const [seller, setSeller] = useState<VaultSellerRecord | null>(initialSeller);
+  const [editingPayout, setEditingPayout] = useState(!initialSeller);
+
+  // Payout setup state
+  const [displayName, setDisplayName] = useState(
+    initialSeller?.display_name || ""
+  );
+  const [upiVpa, setUpiVpa] = useState(initialSeller?.upi_vpa || "");
+  const [defaultApprovalMode, setDefaultApprovalMode] = useState<ApprovalMode>(
+    initialSeller?.default_approval_mode || "MANUAL"
+  );
+  const [telegramChatId, setTelegramChatId] = useState(
+    initialSeller?.telegram_chat_id || ""
+  );
+  const [avighnalinkAppId, setAvighnalinkAppId] = useState(
+    initialSeller?.avighnalink_app_id || ""
+  );
+  const [showAdvancedAppId, setShowAdvancedAppId] = useState(
+    Boolean(initialSeller?.avighnalink_app_id)
+  );
+  const [savingSeller, setSavingSeller] = useState(false);
+  const [sellerError, setSellerError] = useState<string | null>(null);
+
+  // Link creation state
   const [targetUrl, setTargetUrl] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [priceInput, setPriceInput] = useState("49");
   const [buyerFeeEnabled, setBuyerFeeEnabled] = useState(false);
-  const [sellerHandle, setSellerHandle] = useState("");
+  const [linkApprovalMode, setLinkApprovalMode] = useState<ApprovalMode>(
+    initialSeller?.default_approval_mode || "MANUAL"
+  );
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -53,7 +97,8 @@ export function SellerWorkbench() {
   }, []);
 
   const urlValidation = useMemo(() => {
-    if (!targetUrl.trim()) return { valid: false, domain: undefined, error: undefined };
+    if (!targetUrl.trim())
+      return { valid: false, domain: undefined, error: undefined };
     return validateHttpsTargetUrl(targetUrl);
   }, [targetUrl]);
 
@@ -74,13 +119,82 @@ export function SellerWorkbench() {
   const previewTitle = title.trim() || "Untitled Digital Vault";
   const previewDesc = description.trim();
   const previewDomain = urlValidation.domain || "drive.google.com";
-  const previewUpiUri = `upi://pay?pa=${encodeURIComponent(
-    sellerHandle.trim() || "seller@okaxis"
-  )}&pn=VaultLink&am=${(breakdown.totalBuyerPaysPaise / 100).toFixed(2)}&cu=INR`;
+  const previewPayeeName = seller?.display_name || "Creator Vault";
+  const previewPayeeVpa = seller?.upi_vpa || "creator@okaxis";
+  const previewUpiUri = `upi://pay?pa=${previewPayeeVpa}&pn=${encodeURIComponent(
+    previewPayeeName
+  )}&am=${(breakdown.totalBuyerPaysPaise / 100).toFixed(2)}&cu=INR`;
+
+  async function handleSavePayoutSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setSellerError(null);
+
+    const cleanName = displayName.trim();
+    if (cleanName.length < 2 || cleanName.length > 80) {
+      setSellerError("Enter a display name between 2 and 80 characters.");
+      return;
+    }
+
+    const cleanVpa = upiVpa.trim();
+    if (!cleanVpa || !UPI_VPA_REGEX.test(cleanVpa)) {
+      setSellerError("Enter a valid UPI VPA in handle@bank format (e.g. name@okaxis).");
+      return;
+    }
+
+    const cleanChatId = telegramChatId.trim();
+    if (defaultApprovalMode === "MANUAL" && !cleanChatId) {
+      setSellerError(
+        "Telegram Chat ID is required for Manual 1-Tap approval mode."
+      );
+      return;
+    }
+
+    if (cleanChatId && !TELEGRAM_CHAT_ID_REGEX.test(cleanChatId)) {
+      setSellerError(
+        "Telegram Chat ID must be numeric (e.g. 584920192). Send /start to @avighnalink_alerts_bot to copy yours."
+      );
+      return;
+    }
+
+    setSavingSeller(true);
+    try {
+      const res = await fetch("/api/sellers/me", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          display_name: cleanName,
+          upi_vpa: cleanVpa,
+          default_approval_mode: defaultApprovalMode,
+          telegram_chat_id: cleanChatId || null,
+          avighnalink_app_id: avighnalinkAppId.trim() || null,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setSellerError(data.message || "Failed to save payout profile.");
+        return;
+      }
+
+      const saved = data.seller as VaultSellerRecord;
+      setSeller(saved);
+      setLinkApprovalMode(saved.default_approval_mode);
+      setEditingPayout(false);
+    } catch {
+      setSellerError("Network error saving payout settings. Please try again.");
+    } finally {
+      setSavingSeller(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
+
+    if (!seller) {
+      setEditingPayout(true);
+      return;
+    }
 
     const checkedUrl = validateHttpsTargetUrl(targetUrl);
     if (!checkedUrl.valid) {
@@ -98,8 +212,10 @@ export function SellerWorkbench() {
       return;
     }
 
-    if (sellerHandle.trim().length < 3) {
-      setErrorMsg("Enter a valid Seller AvighnaLink ID or UPI handle.");
+    if (linkApprovalMode === "MANUAL" && !seller.telegram_chat_id) {
+      setErrorMsg(
+        "Add your numeric Telegram Chat ID in Payout Settings before creating a Manual 1-Tap link."
+      );
       return;
     }
 
@@ -114,7 +230,7 @@ export function SellerWorkbench() {
           description: description.trim() || null,
           price_paise: pricePaise,
           buyer_fee_enabled: buyerFeeEnabled,
-          seller_avighnalink_id: sellerHandle.trim(),
+          approval_mode: linkApprovalMode,
         }),
       });
 
@@ -139,9 +255,271 @@ export function SellerWorkbench() {
     setDescription("");
     setPriceInput("49");
     setBuyerFeeEnabled(false);
+    setLinkApprovalMode(seller?.default_approval_mode || "MANUAL");
     setErrorMsg(null);
   }
 
+  // 1-Step Seller Payout & Telegram Onboarding Screen
+  if (!seller || editingPayout) {
+    return (
+      <div className="mx-auto max-w-xl">
+        <form
+          onSubmit={handleSavePayoutSettings}
+          className="vault-card relative overflow-hidden rounded-2xl p-6 sm:p-8"
+          noValidate
+        >
+          <div className="vault-ambient pointer-events-none absolute inset-0" />
+          <div className="relative space-y-6">
+            <div className="space-y-2 border-b border-white/[0.08] pb-5">
+              <div className="flex items-center justify-between gap-3">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono-tabular text-[11px] font-medium text-[#10B981]">
+                  <Wallet className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {seller ? "PAYOUT PROFILE" : "1-STEP PAYOUT SETUP"}
+                </span>
+                {userEmail && (
+                  <span className="truncate font-mono-tabular text-[11px] text-[#71717A]">
+                    {userEmail}
+                  </span>
+                )}
+              </div>
+              <h1 className="font-display text-2xl font-semibold tracking-[-0.03em] text-[#FAFAFA]">
+                {seller
+                  ? "Update UPI & Approval Settings"
+                  : "Receive UPI Payments Directly"}
+              </h1>
+              <p className="text-sm text-[#A1A1AA]">
+                Funds settle 100% directly to your UPI VPA with 0% commission —
+                no Android APK required.
+              </p>
+            </div>
+
+            <div className="space-y-4">
+              {/* Display Name */}
+              <div>
+                <label
+                  htmlFor="seller-display-name"
+                  className="mb-2 block text-xs font-medium text-[#A1A1AA]"
+                >
+                  Creator / Business Display Name
+                </label>
+                <input
+                  id="seller-display-name"
+                  type="text"
+                  required
+                  maxLength={80}
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="Aarav Design Studio"
+                  className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 text-sm text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
+                />
+              </div>
+
+              {/* UPI VPA */}
+              <div>
+                <label
+                  htmlFor="seller-upi-vpa"
+                  className="mb-2 flex items-center justify-between text-xs font-medium text-[#A1A1AA]"
+                >
+                  <span>UPI VPA (where buyers pay you)</span>
+                  <span className="font-mono-tabular text-[11px] text-[#71717A]">
+                    handle@bank
+                  </span>
+                </label>
+                <input
+                  id="seller-upi-vpa"
+                  type="text"
+                  required
+                  value={upiVpa}
+                  onChange={(e) => setUpiVpa(e.target.value)}
+                  placeholder="creator@okaxis"
+                  className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 font-mono-tabular text-sm text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
+                />
+              </div>
+
+              {/* Default Unlock Mode */}
+              <div className="space-y-2">
+                <span className="block text-xs font-medium text-[#A1A1AA]">
+                  Default Unlock Mode
+                </span>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setDefaultApprovalMode("MANUAL")}
+                    className={`rounded-xl border p-3.5 text-left transition-all duration-150 ${
+                      defaultApprovalMode === "MANUAL"
+                        ? "border-emerald-500/40 bg-emerald-500/10"
+                        : "border-white/[0.08] bg-[#18181B] hover:border-white/[0.16]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#FAFAFA]">
+                        <MessageSquare
+                          className="h-3.5 w-3.5 text-[#10B981]"
+                          strokeWidth={1.5}
+                        />
+                        Telegram 1-Tap
+                      </span>
+                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono-tabular text-[10px] text-[#10B981]">
+                        DEFAULT
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#A1A1AA]">
+                      APK-less: approve each buyer UTR with one tap on Telegram.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setDefaultApprovalMode("AUTO")}
+                    className={`rounded-xl border p-3.5 text-left transition-all duration-150 ${
+                      defaultApprovalMode === "AUTO"
+                        ? "border-emerald-500/40 bg-emerald-500/10"
+                        : "border-white/[0.08] bg-[#18181B] hover:border-white/[0.16]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#FAFAFA]">
+                        <Zap
+                          className="h-3.5 w-3.5 text-[#10B981]"
+                          strokeWidth={1.5}
+                        />
+                        Bank Relay (Auto)
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#A1A1AA]">
+                      Automated settlement match via your linked AvighnaLink
+                      relay.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Telegram Chat ID */}
+              <div>
+                <label
+                  htmlFor="seller-telegram-chat-id"
+                  className="mb-2 flex items-center justify-between text-xs font-medium text-[#A1A1AA]"
+                >
+                  <span>
+                    Telegram Chat ID{" "}
+                    {defaultApprovalMode === "MANUAL" ? "(Required)" : "(Optional)"}
+                  </span>
+                  <span className="font-mono-tabular text-[11px] text-[#71717A]">
+                    Numeric ID
+                  </span>
+                </label>
+                <input
+                  id="seller-telegram-chat-id"
+                  type="text"
+                  inputMode="numeric"
+                  value={telegramChatId}
+                  onChange={(e) => setTelegramChatId(e.target.value)}
+                  placeholder="584920192"
+                  className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 font-mono-tabular text-sm text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
+                />
+                <p className="mt-1.5 text-[11px] leading-relaxed text-[#71717A]">
+                  Message{" "}
+                  <span className="font-mono-tabular text-[#A1A1AA]">
+                    @avighnalink_alerts_bot
+                  </span>{" "}
+                  on Telegram and tap Start — the bot replies with your numeric
+                  Chat ID.
+                </p>
+              </div>
+
+              {/* Optional AvighnaLink App ID */}
+              <div className="pt-1">
+                {!showAdvancedAppId ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedAppId(true)}
+                    className="text-xs text-[#71717A] underline decoration-white/20 underline-offset-4 transition-colors hover:text-[#FAFAFA]"
+                  >
+                    Optional: connect existing AvighnaLink App ID
+                  </button>
+                ) : (
+                  <div>
+                    <label
+                      htmlFor="seller-app-id"
+                      className="mb-2 flex items-center justify-between text-xs font-medium text-[#A1A1AA]"
+                    >
+                      <span>AvighnaLink App ID (Optional)</span>
+                      <span className="font-mono-tabular text-[11px] text-[#71717A]">
+                        UUID
+                      </span>
+                    </label>
+                    <input
+                      id="seller-app-id"
+                      type="text"
+                      value={avighnalinkAppId}
+                      onChange={(e) => setAvighnalinkAppId(e.target.value)}
+                      placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                      className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 font-mono-tabular text-xs text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {sellerError && (
+              <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+                <AlertCircle
+                  className="mt-0.5 h-4 w-4 shrink-0"
+                  strokeWidth={1.5}
+                />
+                <span>{sellerError}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2.5 sm:flex-row">
+              <button
+                type="submit"
+                disabled={savingSeller}
+                className="flex h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-[#10B981] px-4 text-sm font-semibold text-[#09090B] transition-all duration-150 hover:bg-[#059669] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {savingSeller ? (
+                  <>
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      strokeWidth={1.5}
+                    />
+                    <span>Saving Payout Profile...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="h-4 w-4" strokeWidth={1.5} />
+                    <span>
+                      {seller ? "Save Payout Settings" : "Save & Open Workbench"}
+                    </span>
+                  </>
+                )}
+              </button>
+
+              {seller && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDisplayName(seller.display_name);
+                    setUpiVpa(seller.upi_vpa);
+                    setDefaultApprovalMode(seller.default_approval_mode);
+                    setTelegramChatId(seller.telegram_chat_id || "");
+                    setAvighnalinkAppId(seller.avighnalink_app_id || "");
+                    setSellerError(null);
+                    setEditingPayout(false);
+                  }}
+                  className="flex h-12 items-center justify-center rounded-xl border border-white/[0.08] bg-[#18181B] px-5 text-sm font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98]"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  // Created Link Success Card
   if (createdLink) {
     const resolvedOrigin =
       origin || getConfiguredAppOrigin() || "https://vaultlink.in";
@@ -160,10 +538,13 @@ export function SellerWorkbench() {
         <div className="vault-card relative overflow-hidden rounded-2xl p-6 sm:p-8">
           <div className="vault-ambient pointer-events-none absolute inset-0" />
           <div className="relative space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono-tabular text-xs font-medium text-[#10B981]">
                 <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                VAULT CREATED
+                VAULT CREATED ·{" "}
+                {createdLink.approval_mode === "MANUAL"
+                  ? "TELEGRAM 1-TAP"
+                  : "AUTO RELAY"}
               </span>
               <span className="font-mono-tabular text-xs text-[#71717A]">
                 {createdLink.destination_domain}
@@ -175,7 +556,9 @@ export function SellerWorkbench() {
                 {createdLink.title}
               </h2>
               {createdLink.description && (
-                <p className="text-sm text-[#A1A1AA]">{createdLink.description}</p>
+                <p className="text-sm text-[#A1A1AA]">
+                  {createdLink.description}
+                </p>
               )}
             </div>
 
@@ -201,9 +584,11 @@ export function SellerWorkbench() {
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-[#71717A]">Direct Fee (8%)</div>
+                <div className="text-[11px] text-[#71717A]">
+                  Commission (0%)
+                </div>
                 <div className="mt-1 font-mono-tabular text-sm text-[#A1A1AA]">
-                  -{formatInrFromPaise(finalFees.platformFeePaise)}
+                  ₹0.00
                 </div>
               </div>
               <div>
@@ -227,7 +612,10 @@ export function SellerWorkbench() {
                 className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-4 text-sm font-medium text-[#FAFAFA] transition-all duration-150 hover:border-white/[0.16] active:scale-[0.98]"
               >
                 <span>Open Preview</span>
-                <ArrowUpRight className="h-4 w-4 text-[#10B981]" strokeWidth={1.5} />
+                <ArrowUpRight
+                  className="h-4 w-4 text-[#10B981]"
+                  strokeWidth={1.5}
+                />
               </Link>
             </div>
 
@@ -247,10 +635,43 @@ export function SellerWorkbench() {
     );
   }
 
+  // Split-Pane Seller Workbench
   return (
     <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
       {/* Left Pane: Precision Seller Form */}
-      <div className="lg:col-span-7">
+      <div className="space-y-4 lg:col-span-7">
+        {/* Authenticated Payout Profile Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.08] bg-[#111113] px-5 py-3.5">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-sm font-medium text-[#FAFAFA]">
+                {seller.display_name}
+              </span>
+              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono-tabular text-[10px] font-medium text-[#10B981]">
+                0% COMMISSION
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs text-[#A1A1AA]">
+              <span>{seller.upi_vpa}</span>
+              <span className="text-[#71717A]">·</span>
+              <span className="text-[#71717A]">
+                {seller.default_approval_mode === "MANUAL"
+                  ? `Telegram ${seller.telegram_chat_id || "Unset"}`
+                  : "Bank Relay"}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setEditingPayout(true)}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#18181B] px-3 text-xs font-medium text-[#FAFAFA] transition-all duration-150 hover:border-white/[0.16] active:scale-[0.98]"
+          >
+            <Settings2 className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+            <span>Payout Settings</span>
+          </button>
+        </div>
+
         <form
           onSubmit={handleSubmit}
           className="vault-card rounded-2xl p-6 sm:p-8"
@@ -261,7 +682,8 @@ export function SellerWorkbench() {
               Create Monetized Vault Link
             </h1>
             <p className="mt-1 text-sm text-[#A1A1AA]">
-              Destination URL stays hidden server-side until UPI settlement is verified.
+              Destination URL stays hidden server-side until UPI settlement is
+              verified.
             </p>
           </div>
 
@@ -295,9 +717,13 @@ export function SellerWorkbench() {
                   className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] pl-10 pr-3.5 font-mono-tabular text-sm text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
                 />
               </div>
-              {targetUrl.trim().length > 0 && !urlValidation.valid && urlValidation.error && (
-                <p className="mt-1.5 text-xs text-red-400">{urlValidation.error}</p>
-              )}
+              {targetUrl.trim().length > 0 &&
+                !urlValidation.valid &&
+                urlValidation.error && (
+                  <p className="mt-1.5 text-xs text-red-400">
+                    {urlValidation.error}
+                  </p>
+                )}
             </div>
 
             {/* Title */}
@@ -387,7 +813,60 @@ export function SellerWorkbench() {
               </div>
             </div>
 
-            {/* Pass 3% buyer fee toggle + Live Seller Net Breakdown */}
+            {/* Per-Link Approval Mode Toggle */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-4">
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-xs font-medium text-[#A1A1AA]">
+                  Link Approval Mode
+                </span>
+                <span className="font-mono-tabular text-[11px] text-[#71717A]">
+                  {linkApprovalMode === "MANUAL"
+                    ? "Telegram 1-Tap"
+                    : "Automated Relay"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLinkApprovalMode("MANUAL")}
+                  className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-all duration-150 ${
+                    linkApprovalMode === "MANUAL"
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-[#10B981]"
+                      : "border-white/[0.08] bg-[#111113] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>Manual (Telegram)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLinkApprovalMode("AUTO")}
+                  className={`flex h-10 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-all duration-150 ${
+                    linkApprovalMode === "AUTO"
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-[#10B981]"
+                      : "border-white/[0.08] bg-[#111113] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  }`}
+                >
+                  <Zap className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>Auto (Bank Relay)</span>
+                </button>
+              </div>
+              {linkApprovalMode === "MANUAL" && !seller.telegram_chat_id && (
+                <p className="mt-2.5 text-xs text-amber-400">
+                  No Telegram Chat ID saved.{" "}
+                  <button
+                    type="button"
+                    onClick={() => setEditingPayout(true)}
+                    className="underline underline-offset-4 hover:text-amber-300"
+                  >
+                    Add it in Payout Settings
+                  </button>{" "}
+                  to activate Manual 1-Tap approvals.
+                </p>
+              )}
+            </div>
+
+            {/* Pass 3% buyer fee toggle + 0% Commission Breakdown */}
             <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-4">
               <div className="flex items-center justify-between gap-4">
                 <div>
@@ -395,8 +874,8 @@ export function SellerWorkbench() {
                     Pass 3% buyer fee to buyer
                   </div>
                   <p className="mt-0.5 text-xs text-[#71717A]">
-                    Adds 3% convenience fee at checkout, increasing your net payout from
-                    92% to 95%.
+                    Adds 3% buyer convenience fee at checkout. Zero VaultLink
+                    commission deducted from your payout.
                   </p>
                 </div>
                 <button
@@ -442,11 +921,9 @@ export function SellerWorkbench() {
                     {formatInrFromPaise(breakdown.totalBuyerPaysPaise)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between text-[#71717A]">
-                  <span>Direct Fee (8.0%: 7% VaultLink + 1% AvighnaLink)</span>
-                  <span className="font-mono-tabular">
-                    -{formatInrFromPaise(breakdown.platformFeePaise)}
-                  </span>
+                <div className="flex items-center justify-between text-[#10B981]">
+                  <span>VaultLink Commission (0%)</span>
+                  <span className="font-mono-tabular">₹0.00</span>
                 </div>
                 <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 text-sm font-medium">
                   <span className="text-[#FAFAFA]">Seller Net Payout</span>
@@ -455,28 +932,6 @@ export function SellerWorkbench() {
                   </span>
                 </div>
               </div>
-            </div>
-
-            {/* Seller AvighnaLink ID / Handle */}
-            <div>
-              <label
-                htmlFor="seller-id"
-                className="mb-2 flex items-center justify-between text-xs font-medium text-[#A1A1AA]"
-              >
-                <span>Seller AvighnaLink ID / UPI Handle</span>
-                <span className="font-mono-tabular text-[11px] text-[#71717A]">
-                  Direct VPA or App ID
-                </span>
-              </label>
-              <input
-                id="seller-id"
-                type="text"
-                required
-                value={sellerHandle}
-                onChange={(e) => setSellerHandle(e.target.value)}
-                placeholder="creator@okaxis"
-                className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 font-mono-tabular text-sm text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
-              />
             </div>
 
             {errorMsg && (
@@ -500,7 +955,8 @@ export function SellerWorkbench() {
                 <>
                   <Lock className="h-4 w-4" strokeWidth={1.5} />
                   <span>
-                    Create Vault Link · {formatRupeesCompact(breakdown.basePricePaise)}
+                    Create Vault Link ·{" "}
+                    {formatRupeesCompact(breakdown.basePricePaise)}
                   </span>
                 </>
               )}
@@ -513,7 +969,10 @@ export function SellerWorkbench() {
       <div className="lg:col-span-5 lg:sticky lg:top-24">
         <div className="mb-3 flex items-center justify-between px-1">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA]">
-            <Smartphone className="h-3.5 w-3.5 text-[#10B981]" strokeWidth={1.5} />
+            <Smartphone
+              className="h-3.5 w-3.5 text-[#10B981]"
+              strokeWidth={1.5}
+            />
             Live Buyer Preview
           </span>
           <span className="font-mono-tabular text-[11px] text-[#71717A]">
@@ -529,7 +988,9 @@ export function SellerWorkbench() {
               <Lock className="h-3 w-3 text-[#10B981]" strokeWidth={1.5} />
               vaultlink.in/preview
             </span>
-            <span className="font-mono-tabular text-[10px] text-[#71717A]">HTTPS</span>
+            <span className="font-mono-tabular text-[10px] text-[#71717A]">
+              HTTPS
+            </span>
           </div>
 
           {/* Live Paywall Card */}
@@ -539,7 +1000,10 @@ export function SellerWorkbench() {
               {/* Header */}
               <div className="flex items-center justify-between">
                 <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#18181B]">
-                  <Lock className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                  <Lock
+                    className="h-4 w-4 text-[#A1A1AA]"
+                    strokeWidth={1.5}
+                  />
                 </span>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#18181B] px-2.5 py-0.5 font-mono-tabular text-[10px] uppercase tracking-wider text-[#A1A1AA]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#71717A]" />
@@ -547,13 +1011,16 @@ export function SellerWorkbench() {
                 </span>
               </div>
 
-              {/* Title + Description */}
+              {/* Title + Seller Attribution + Description */}
               <div className="space-y-1">
-                <h3 className="font-display text-lg font-semibold tracking-[-0.03em] text-[#FAFAFA] line-clamp-2">
+                <div className="font-mono-tabular text-[11px] text-[#71717A]">
+                  Seller · {seller.display_name}
+                </div>
+                <h3 className="font-display line-clamp-2 text-lg font-semibold tracking-[-0.03em] text-[#FAFAFA]">
                   {previewTitle}
                 </h3>
                 {previewDesc && (
-                  <p className="text-xs text-[#A1A1AA] line-clamp-2">
+                  <p className="line-clamp-2 text-xs text-[#A1A1AA]">
                     {previewDesc}
                   </p>
                 )}
@@ -561,7 +1028,10 @@ export function SellerWorkbench() {
 
               {/* Masked Domain Pill */}
               <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-3 py-2">
-                <Globe className="h-3.5 w-3.5 shrink-0 text-[#71717A]" strokeWidth={1.5} />
+                <Globe
+                  className="h-3.5 w-3.5 shrink-0 text-[#71717A]"
+                  strokeWidth={1.5}
+                />
                 <span className="truncate font-mono-tabular text-xs text-[#A1A1AA]">
                   Locked · {previewDomain}
                 </span>
@@ -612,8 +1082,14 @@ export function SellerWorkbench() {
               <div className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#10B981] text-xs font-semibold text-[#09090B]">
                 <ShieldCheck className="h-4 w-4" strokeWidth={1.5} />
                 <span>
-                  Pay {formatInrFromPaise(breakdown.totalBuyerPaysPaise)} via UPI App
+                  Pay {formatInrFromPaise(breakdown.totalBuyerPaysPaise)} via
+                  UPI App
                 </span>
+              </div>
+
+              {/* Compact PLG Footer Preview */}
+              <div className="border-t border-white/[0.08] pt-3 text-center font-mono-tabular text-[10px] text-[#71717A]">
+                0% Commission · Instant UPI Delivery · Powered by AvighnaLink
               </div>
             </div>
           </div>

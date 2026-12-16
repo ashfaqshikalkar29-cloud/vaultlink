@@ -21,7 +21,7 @@ export function Navbar({ showCreateCta = true, rightSlot }: NavbarProps) {
             VaultLink
           </span>
           <span className="rounded-full border border-white/[0.08] bg-[#18181B] px-2 py-0.5 font-mono-tabular text-[11px] text-[#71717A]">
-            v0.1
+            v1.1
           </span>
         </Link>
 

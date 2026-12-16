@@ -1,9 +1,10 @@
 import type { FeeBreakdown } from "@/types/vaultlink";
 
-export const DEFAULT_PLATFORM_FEE_BPS = 800; // 8.0% = 7% VaultLink + 1% AvighnaLink
+export const DEFAULT_PLATFORM_FEE_BPS = 0; // 0% Commission — direct UPI settlement
 export const BUYER_FEE_BPS = 300; // 3.0% optional buyer convenience fee
 export const MIN_PRICE_PAISE = 100; // ₹1.00
 export const MAX_PRICE_PAISE = 10000000; // ₹1,00,000.00
+export const UPI_VPA_REGEX = /^[\w.\-]+@[\w.\-]+$/;
 
 export function validateHttpsTargetUrl(rawUrl: string): {
   valid: boolean;
@@ -59,7 +60,8 @@ export function calculateFeeBreakdown(
     : 0;
   const totalBuyerPaysPaise = safeBase + buyerFeePaise;
   const platformFeePaise = Math.round((safeBase * platformFeeBps) / 10000);
-  const avighnalinkFeePaise = Math.round((safeBase * 100) / 10000);
+  const avighnalinkFeePaise =
+    platformFeePaise > 0 ? Math.min(platformFeePaise, Math.round((safeBase * 100) / 10000)) : 0;
   const vaultlinkFeePaise = Math.max(0, platformFeePaise - avighnalinkFeePaise);
   const sellerNetPaise = Math.max(0, totalBuyerPaysPaise - platformFeePaise);
 

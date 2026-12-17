@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import type {
   ApprovalMode,
+  ConnectedSellerWallet,
+  GasLedgerEntry,
   OrderStatus,
+  SellerTopupSession,
   TelegramBindSessionStatus,
 } from "@/types/vaultlink";
 
@@ -16,12 +19,14 @@ const VERIFY_UTR_TIMEOUT_MS = 12000;
 export class AvighnaLinkUpstreamError extends Error {
   public readonly status: number;
   public readonly rawBody: string;
+  public readonly code?: string;
 
-  constructor(status: number, message: string, rawBody = "") {
+  constructor(status: number, message: string, rawBody = "", code?: string) {
     super(message);
     this.name = "AvighnaLinkUpstreamError";
     this.status = status;
     this.rawBody = rawBody;
+    this.code = code;
   }
 }
 
@@ -187,6 +192,7 @@ export interface CreateAvighnaLinkSessionParams {
   title: string;
   totalPayablePaise: number;
   sellerAvighnaLinkId: string;
+  externalSellerId?: string | null;
   payeeName?: string;
   payeeVpa?: string;
   approvalMode?: ApprovalMode;
@@ -302,14 +308,19 @@ export async function createAvighnaLinkSession(
 
   // Verified against AvighnaLink CreateOrderSchema: `mode: "DIRECT"` produces `order_kind: "STANDARD"`.
   // Automatic retry with `mode: "STANDARD"` is included if an upstream instance expects `"STANDARD"`.
+  const cleanExternalSellerId = params.externalSellerId?.trim() || null;
+
   const basePayload: Record<string, unknown> = {
     amount_paise: params.totalPayablePaise,
     payee_name: resolvedPayeeName,
     mode: "DIRECT",
     approval_mode: resolvedApprovalMode,
     expires_in_seconds: 300,
+    ...(cleanExternalSellerId
+      ? { external_seller_id: cleanExternalSellerId }
+      : {}),
     metadata: {
-      source: "vaultlink_v111",
+      source: "vaultlink_v12",
       order_code: params.orderCode,
       vault_order_code: params.orderCode,
       slug: params.slug,
@@ -317,6 +328,9 @@ export async function createAvighnaLinkSession(
       seller_avighnalink_id: sellerId,
       seller_name: resolvedPayeeName,
       item_title: params.itemTitle?.trim() || params.title.trim(),
+      ...(cleanExternalSellerId
+        ? { external_seller_id: cleanExternalSellerId }
+        : {}),
       ...(params.telegramChatId?.trim()
         ? { telegram_chat_id: params.telegramChatId.trim() }
         : {}),
@@ -369,32 +383,46 @@ export async function createAvighnaLinkSession(
       console.error(
         `[AvighnaLink] Non-2xx from ${endpoint} (${res.status}): ${rawText.slice(0, 600)}`
       );
+
+      let parsedCode: string | undefined;
+      let detail = rawText.slice(0, 400) || res.statusText || "Upstream error";
+      try {
+        const errJson = JSON.parse(rawText) as Record<string, unknown>;
+        const rawErrCode = errJson.code || errJson.error;
+        if (typeof rawErrCode === "string" && rawErrCode.trim()) {
+          parsedCode = rawErrCode.trim();
+        }
+        const msg = errJson.message || errJson.details || errJson.error;
+        if (typeof msg === "string" && msg.trim()) {
+          const codePrefix =
+            parsedCode && parsedCode !== msg.trim() ? `${parsedCode}: ` : "";
+          detail = `${codePrefix}${msg.trim()}`;
+        }
+      } catch {
+        // Keep rawText slice
+      }
+
+      if (res.status === 402) {
+        throw new AvighnaLinkUpstreamError(
+          402,
+          detail,
+          rawText,
+          parsedCode || "SELLER_GAS_PAUSED"
+        );
+      }
+
       if (isDevFallbackAllowed()) {
         return buildFallbackSession(
           params,
           `AvighnaLink returned ${res.status}; using Dev Fallback Simulator`
         );
       }
-      let detail = rawText.slice(0, 400) || res.statusText || "Upstream error";
-      try {
-        const errJson = JSON.parse(rawText) as Record<string, unknown>;
-        const msg = errJson.message || errJson.details || errJson.error;
-        if (typeof msg === "string" && msg.trim()) {
-          const codePrefix =
-            typeof errJson.error === "string" &&
-            errJson.error.trim() &&
-            errJson.error.trim() !== msg.trim()
-              ? `${errJson.error.trim()}: `
-              : "";
-          detail = `${codePrefix}${msg.trim()}`;
-        }
-      } catch {
-        // Keep rawText slice
-      }
+
       throw new AvighnaLinkUpstreamError(
         res.status,
         `AvighnaLink HTTP ${res.status} — ${detail}`,
-        rawText
+        rawText,
+        parsedCode
       );
     }
 
@@ -479,7 +507,10 @@ export async function createAvighnaLinkSession(
       mode: "AVIGHNALINK_LIVE",
     };
   } catch (err) {
-    if (err instanceof AvighnaLinkUpstreamError && !isDevFallbackAllowed()) {
+    if (
+      err instanceof AvighnaLinkUpstreamError &&
+      (err.status === 402 || !isDevFallbackAllowed())
+    ) {
       throw err;
     }
     const message = err instanceof Error ? err.message : "AvighnaLink unreachable";
@@ -727,10 +758,13 @@ export async function createTelegramBindSession(params: {
       },
       body: JSON.stringify({
         prefix: "vl_",
+        external_seller_id: params.sellerUserId,
         seller_user_id: params.sellerUserId,
+        label: params.sellerName?.trim() || undefined,
         seller_name: params.sellerName?.trim() || undefined,
         metadata: {
-          source: "vaultlink_v111",
+          source: "vaultlink_v12",
+          external_seller_id: params.sellerUserId,
           seller_user_id: params.sellerUserId,
           seller_name: params.sellerName?.trim() || undefined,
         },
@@ -890,6 +924,318 @@ export async function pollTelegramBindSession(
     throw new AvighnaLinkUpstreamError(
       502,
       `AvighnaLink Telegram bind poll failed: ${msg}`
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 Connected Seller Gas Wallet, Sync & Topup Client (Server-Only)
+// ---------------------------------------------------------------------------
+
+function normalizeLedgerEntry(raw: unknown, idx: number): GasLedgerEntry {
+  const row = (raw && typeof raw === "object"
+    ? raw
+    : {}) as Record<string, unknown>;
+  const amountPaise = Number(row.amount_paise ?? row.delta_paise ?? 0);
+  const balAfter =
+    row.balance_after_paise !== undefined && row.balance_after_paise !== null
+      ? Number(row.balance_after_paise)
+      : null;
+  const entryType = String(row.entry_type ?? row.type ?? row.kind ?? "LEDGER");
+  const description = String(
+    row.description ?? row.reason ?? row.note ?? entryType
+  );
+  return {
+    id: String(row.id ?? `entry_${idx}`),
+    amount_paise: Number.isFinite(amountPaise) ? amountPaise : 0,
+    balance_after_paise:
+      balAfter !== null && Number.isFinite(balAfter) ? balAfter : null,
+    entry_type: entryType,
+    description,
+    created_at: String(row.created_at || new Date().toISOString()),
+  };
+}
+
+function normalizeWalletPayload(raw: unknown): ConnectedSellerWallet {
+  const obj =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const inner =
+    obj.wallet && typeof obj.wallet === "object"
+      ? (obj.wallet as Record<string, unknown>)
+      : obj.seller && typeof obj.seller === "object"
+      ? { ...obj, ...(obj.seller as Record<string, unknown>) }
+      : obj;
+
+  const rawLedger = Array.isArray(obj.ledger)
+    ? obj.ledger
+    : Array.isArray(inner.ledger)
+    ? inner.ledger
+    : Array.isArray(obj.entries)
+    ? obj.entries
+    : [];
+
+  return {
+    exists: true,
+    external_seller_id:
+      typeof inner.external_seller_id === "string"
+        ? inner.external_seller_id
+        : undefined,
+    balance_paise: Number.isFinite(Number(inner.balance_paise))
+      ? Number(inner.balance_paise)
+      : 0,
+    tier:
+      typeof inner.tier === "number" || typeof inner.tier === "string"
+        ? inner.tier
+        : 0,
+    tier_label:
+      typeof inner.tier_label === "string" ? inner.tier_label : undefined,
+    promo_status:
+      typeof inner.promo_status === "string" ? inner.promo_status : null,
+    checkout_paused: Boolean(inner.checkout_paused),
+    overdraft_grace_expires_at:
+      typeof inner.overdraft_grace_expires_at === "string"
+        ? inner.overdraft_grace_expires_at
+        : null,
+    overdraft_overdue: Boolean(inner.overdraft_overdue),
+    ledger: rawLedger.map(normalizeLedgerEntry),
+  };
+}
+
+export async function syncConnectedSeller(params: {
+  external_seller_id: string;
+  display_name?: string | null;
+  payee_vpa?: string | null;
+  telegram_chat_id?: string | null;
+}): Promise<Record<string, unknown>> {
+  const baseUrl = getAvighnaLinkBaseUrl();
+  const apiKey = process.env.AVIGHNALINK_API_KEY?.trim() || "";
+
+  if (!apiKey || apiKey.includes("your_api_key")) {
+    throw new AvighnaLinkUpstreamError(
+      502,
+      "AVIGHNALINK_API_KEY is not configured on the server"
+    );
+  }
+
+  const endpoint = `${baseUrl}/api/v1/connect/sellers/sync`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
+  const bodyPayload: Record<string, unknown> = {
+    external_seller_id: params.external_seller_id.trim(),
+  };
+  if (params.display_name?.trim()) {
+    bodyPayload.display_name = params.display_name.trim();
+  }
+  if (params.payee_vpa?.trim()) {
+    bodyPayload.payee_vpa = params.payee_vpa.trim().toLowerCase();
+  }
+  if (params.telegram_chat_id?.trim()) {
+    bodyPayload.telegram_chat_id = params.telegram_chat_id.trim();
+  }
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(bodyPayload),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text().catch(() => "");
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok) {
+      const msg = parsed.message || parsed.error || `HTTP ${res.status}`;
+      throw new AvighnaLinkUpstreamError(
+        res.status,
+        `AvighnaLink seller sync failed (${res.status}): ${String(msg)}`,
+        rawText,
+        typeof parsed.error === "string" ? parsed.error : undefined
+      );
+    }
+
+    return parsed;
+  } catch (err) {
+    if (err instanceof AvighnaLinkUpstreamError) throw err;
+    throw new AvighnaLinkUpstreamError(
+      502,
+      `AvighnaLink seller sync error: ${
+        err instanceof Error ? err.message : "Network error"
+      }`
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function getConnectedSellerWallet(
+  externalSellerId: string
+): Promise<ConnectedSellerWallet> {
+  const baseUrl = getAvighnaLinkBaseUrl();
+  const apiKey = process.env.AVIGHNALINK_API_KEY?.trim() || "";
+
+  if (!apiKey || apiKey.includes("your_api_key")) {
+    throw new AvighnaLinkUpstreamError(
+      502,
+      "AVIGHNALINK_API_KEY is not configured on the server"
+    );
+  }
+
+  const endpoint = `${baseUrl}/api/v1/connect/sellers/${encodeURIComponent(
+    externalSellerId.trim()
+  )}/wallet`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text().catch(() => "");
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok) {
+      const msg = parsed.message || parsed.error || `HTTP ${res.status}`;
+      throw new AvighnaLinkUpstreamError(
+        res.status,
+        String(msg),
+        rawText,
+        typeof parsed.error === "string" ? parsed.error : undefined
+      );
+    }
+
+    return normalizeWalletPayload(parsed);
+  } catch (err) {
+    if (err instanceof AvighnaLinkUpstreamError) throw err;
+    throw new AvighnaLinkUpstreamError(
+      502,
+      `AvighnaLink wallet request failed: ${
+        err instanceof Error ? err.message : "Network error"
+      }`
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function createConnectedSellerTopup(
+  externalSellerId: string,
+  amountPaise: number
+): Promise<SellerTopupSession> {
+  const baseUrl = getAvighnaLinkBaseUrl();
+  const apiKey = process.env.AVIGHNALINK_API_KEY?.trim() || "";
+
+  if (!apiKey || apiKey.includes("your_api_key")) {
+    throw new AvighnaLinkUpstreamError(
+      502,
+      "AVIGHNALINK_API_KEY is not configured on the server"
+    );
+  }
+
+  const endpoint = `${baseUrl}/api/v1/connect/sellers/${encodeURIComponent(
+    externalSellerId.trim()
+  )}/topup`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ amount_paise: amountPaise }),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text().catch(() => "");
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok) {
+      const msg = parsed.message || parsed.error || `HTTP ${res.status}`;
+      throw new AvighnaLinkUpstreamError(
+        res.status,
+        String(msg),
+        rawText,
+        typeof parsed.error === "string" ? parsed.error : undefined
+      );
+    }
+
+    const inner =
+      parsed.topup && typeof parsed.topup === "object"
+        ? (parsed.topup as Record<string, unknown>)
+        : parsed.order && typeof parsed.order === "object"
+        ? (parsed.order as Record<string, unknown>)
+        : parsed;
+
+    const orderId = String(inner.order_id ?? inner.id ?? "").trim();
+    const checkoutUrl = String(
+      inner.checkout_url ?? inner.url ?? inner.payment_url ?? ""
+    ).trim();
+    const baseAmount = Number(inner.base_amount_paise ?? amountPaise);
+    const exactPayable = Number(
+      inner.exact_payable_paise ?? inner.payable_amount_paise ?? amountPaise
+    );
+    const surgePaise = Number(
+      inner.surge_paise ?? Math.max(0, exactPayable - baseAmount)
+    );
+    const expiresAt = String(
+      inner.expires_at || new Date(Date.now() + 10 * 60 * 1000).toISOString()
+    );
+
+    if (!orderId || !checkoutUrl) {
+      throw new AvighnaLinkUpstreamError(
+        502,
+        "AvighnaLink returned an incomplete topup checkout response",
+        rawText
+      );
+    }
+
+    return {
+      order_id: orderId,
+      checkout_url: checkoutUrl,
+      base_amount_paise: Number.isFinite(baseAmount) ? baseAmount : amountPaise,
+      exact_payable_paise: Number.isFinite(exactPayable)
+        ? exactPayable
+        : amountPaise,
+      surge_paise: Number.isFinite(surgePaise) ? surgePaise : 0,
+      expires_at: expiresAt,
+    };
+  } catch (err) {
+    if (err instanceof AvighnaLinkUpstreamError) throw err;
+    throw new AvighnaLinkUpstreamError(
+      502,
+      `AvighnaLink topup request failed: ${
+        err instanceof Error ? err.message : "Network error"
+      }`
     );
   } finally {
     clearTimeout(timer);

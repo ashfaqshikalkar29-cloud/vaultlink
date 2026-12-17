@@ -3,8 +3,10 @@ import { getAuthenticatedUser } from "@/lib/auth";
 import {
   AvighnaLinkUpstreamError,
   pollTelegramBindSession,
+  syncConnectedSeller,
 } from "@/lib/avighnalink";
 import {
+  getSellerByUserId,
   getTelegramBindSessionForUser,
   markTelegramBindSessionStatus,
 } from "@/lib/db";
@@ -80,6 +82,24 @@ export async function GET(
         status: "CONNECTED",
         telegramChatId: upstream.telegram_chat_id,
       });
+
+      try {
+        const existingSeller = await getSellerByUserId(user.id);
+        await syncConnectedSeller({
+          external_seller_id: user.id,
+          display_name:
+            existingSeller?.display_name ||
+            user.email?.split("@")[0] ||
+            "VaultLink Creator",
+          payee_vpa: existingSeller?.upi_vpa || null,
+          telegram_chat_id: upstream.telegram_chat_id,
+        });
+      } catch (syncErr) {
+        console.warn(
+          "[GET /api/sellers/telegram/connect/[sessionId]] Non-fatal sync error:",
+          syncErr instanceof Error ? syncErr.message : syncErr
+        );
+      }
 
       return NextResponse.json(
         {

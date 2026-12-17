@@ -119,6 +119,7 @@ export async function POST(
           itemTitle: link.title,
           totalPayablePaise: fees.totalBuyerPaysPaise,
           sellerAvighnaLinkId: link.seller_avighnalink_id,
+          externalSellerId: seller?.user_id ?? null,
           payeeName: resolvedPayeeName,
           payeeVpa: resolvedPayeeVpa,
           approvalMode,
@@ -126,6 +127,26 @@ export async function POST(
           telegramChatId: seller?.telegram_chat_id ?? null,
         });
       } catch (upstreamErr) {
+        if (
+          upstreamErr instanceof AvighnaLinkUpstreamError &&
+          upstreamErr.status === 402
+        ) {
+          await updateVaultOrderStatus({
+            orderCode: order.order_code,
+            status: "FAILED",
+            rawUpstreamStatus: upstreamErr.code || "SELLER_GAS_PAUSED",
+            rejectionReason: null,
+          });
+          return NextResponse.json(
+            {
+              error: "SellerGasPaused",
+              message:
+                "This vault's checkout is temporarily paused by the seller. Please check back shortly.",
+            },
+            { status: 402, headers: { "Cache-Control": "no-store" } }
+          );
+        }
+
         const upstreamStatus =
           upstreamErr instanceof AvighnaLinkUpstreamError
             ? upstreamErr.status

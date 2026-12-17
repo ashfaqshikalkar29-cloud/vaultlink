@@ -1,6 +1,8 @@
 import type { FeeBreakdown } from "@/types/vaultlink";
 
-export const DEFAULT_PLATFORM_FEE_BPS = 0; // 0% Commission — direct UPI settlement
+// Flat 8% all-in fee deducted from seller AvighnaLink gas balance alongside buyer verification paise
+// so sellers net an exact 92% of listed price directly in UPI (before optional 3% buyer fee).
+export const DEFAULT_PLATFORM_FEE_BPS = 800;
 export const BUYER_FEE_BPS = 300; // 3.0% optional buyer convenience fee
 export const MIN_PRICE_PAISE = 100; // ₹1.00
 export const MAX_PRICE_PAISE = 10000000; // ₹1,00,000.00

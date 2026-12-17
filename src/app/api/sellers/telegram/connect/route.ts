@@ -24,7 +24,8 @@ export async function POST() {
 
     const upstream = await createTelegramBindSession({
       sellerUserId: user.id,
-      sellerName: seller?.display_name ?? user.email ?? null,
+      sellerName:
+        seller?.display_name || user.email?.split("@")[0] || "VaultLink Creator",
     });
 
     await createTelegramBindSessionRecord({

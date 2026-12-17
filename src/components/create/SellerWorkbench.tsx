@@ -416,8 +416,9 @@ export function SellerWorkbench({
                   : "Receive UPI Payments Directly"}
               </h1>
               <p className="text-sm text-[#A1A1AA]">
-                Funds settle 100% directly to your UPI VPA with 0% commission —
-                no Android APK required.
+                Buyer pays straight to your UPI. Flat 8% fee is deducted from
+                your AvighnaLink Gas wallet — get ₹25 free starter gas on UPI
+                + Telegram bind · ₹0/month · No KYC.
               </p>
             </div>
 
@@ -807,10 +808,10 @@ export function SellerWorkbench({
               </div>
               <div>
                 <div className="text-[11px] text-[#71717A]">
-                  Commission (0%)
+                  Flat Gas Fee (8%)
                 </div>
                 <div className="mt-1 font-mono-tabular text-sm text-[#A1A1AA]">
-                  ₹0.00
+                  -{formatInrFromPaise(finalFees.platformFeePaise)}
                 </div>
               </div>
               <div>
@@ -870,7 +871,7 @@ export function SellerWorkbench({
                 {seller.display_name}
               </span>
               <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono-tabular text-[10px] font-medium text-[#10B981]">
-                0% COMMISSION
+                FLAT 8% GAS FEE · ₹0/MO
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs text-[#A1A1AA]">
@@ -1090,7 +1091,7 @@ export function SellerWorkbench({
               )}
             </div>
 
-            {/* Pass 3% buyer fee toggle + 0% Commission Breakdown */}
+            {/* Pass 3% buyer fee toggle + Flat 8% Gas Breakdown */}
             <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-4">
               <div className="flex items-center justify-between gap-4">
                 <div>
@@ -1098,8 +1099,8 @@ export function SellerWorkbench({
                     Pass 3% buyer fee to buyer
                   </div>
                   <p className="mt-0.5 text-xs text-[#71717A]">
-                    Adds 3% buyer convenience fee at checkout. Zero VaultLink
-                    commission deducted from your payout.
+                    Adds 3% buyer convenience fee at checkout, lifting your net
+                    from 92% to 95%.
                   </p>
                 </div>
                 <button
@@ -1140,21 +1141,30 @@ export function SellerWorkbench({
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-[#FAFAFA]">
-                  <span>Buyer Total Payable</span>
+                  <span>Buyer Total Payable (Straight to your UPI)</span>
                   <span className="font-mono-tabular font-medium">
                     {formatInrFromPaise(breakdown.totalBuyerPaysPaise)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between text-[#10B981]">
-                  <span>VaultLink Commission (0%)</span>
-                  <span className="font-mono-tabular">₹0.00</span>
+                <div className="flex items-center justify-between text-[#A1A1AA]">
+                  <span>Flat 8% Gas Wallet Fee</span>
+                  <span className="font-mono-tabular">
+                    -{formatInrFromPaise(breakdown.platformFeePaise)}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between border-t border-white/[0.08] pt-2.5 text-sm font-medium">
-                  <span className="text-[#FAFAFA]">Seller Net Payout</span>
+                  <span className="text-[#FAFAFA]">
+                    Seller Net ({buyerFeeEnabled ? "95%" : "92%"})
+                  </span>
                   <span className="font-mono-tabular font-semibold text-[#10B981]">
                     {formatInrFromPaise(breakdown.sellerNetPaise)}
                   </span>
                 </div>
+                <p className="pt-1 text-[11px] leading-relaxed text-[#71717A]">
+                  Flat 8% fee (plus tiny buyer verification paise) deducts from
+                  your AvighnaLink Gas wallet · ₹25 free starter gas · ₹0/mo ·
+                  No KYC.
+                </p>
               </div>
             </div>
 
@@ -1313,7 +1323,7 @@ export function SellerWorkbench({
 
               {/* Compact PLG Footer Preview */}
               <div className="border-t border-white/[0.08] pt-3 text-center font-mono-tabular text-[10px] text-[#71717A]">
-                0% Commission · Instant UPI Delivery · Powered by AvighnaLink
+                Flat 8% Fee · ₹0/month · No KYC · Powered by AvighnaLink
               </div>
             </div>
           </div>

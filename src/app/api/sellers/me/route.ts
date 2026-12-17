@@ -5,6 +5,7 @@ import {
   getTelegramBindSessionForUser,
   upsertSellerProfile,
 } from "@/lib/db";
+import { syncConnectedSeller } from "@/lib/avighnalink";
 import { UPI_VPA_REGEX } from "@/lib/pricing";
 import type { ApprovalMode } from "@/types/vaultlink";
 
@@ -190,6 +191,20 @@ export async function PUT(request: NextRequest) {
       default_approval_mode: defaultApprovalMode,
       avighnalink_app_id: avighnalinkAppId,
     });
+
+    try {
+      await syncConnectedSeller({
+        external_seller_id: user.id,
+        display_name: seller.display_name,
+        payee_vpa: seller.upi_vpa,
+        telegram_chat_id: seller.telegram_chat_id,
+      });
+    } catch (syncErr) {
+      console.warn(
+        "[PUT /api/sellers/me] Non-fatal AvighnaLink seller sync failed:",
+        syncErr instanceof Error ? syncErr.message : syncErr
+      );
+    }
 
     return NextResponse.json({ seller }, { status: 200 });
   } catch (err) {

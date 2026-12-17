@@ -50,6 +50,7 @@ type PaywallPhase =
   | "VERIFYING"
   | "REJECTED"
   | "EXPIRED"
+  | "PAUSED"
   | "UNLOCKED"
   | "FAILED";
 
@@ -62,11 +63,13 @@ function formatCountdown(seconds: number): string {
 
 class CheckoutRequestError extends Error {
   public readonly httpStatus: number;
+  public readonly errorCode?: string;
 
-  constructor(httpStatus: number, message: string) {
+  constructor(httpStatus: number, message: string, errorCode?: string) {
     super(message);
     this.name = "CheckoutRequestError";
     this.httpStatus = httpStatus;
+    this.errorCode = errorCode;
   }
 }
 
@@ -108,7 +111,9 @@ async function requestCheckoutSession(
           data.error ||
           `Checkout initialization failed (HTTP ${httpStatus})`
       );
-      throw new CheckoutRequestError(httpStatus, detailMsg);
+      const errorCode =
+        typeof data.error === "string" ? data.error.trim() : undefined;
+      throw new CheckoutRequestError(httpStatus, detailMsg, errorCode);
     }
 
     return data as unknown as CheckoutSessionPayload;
@@ -209,6 +214,17 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
           window.sessionStorage.removeItem(storageKey);
         }
         setSession(null);
+        if (
+          err instanceof CheckoutRequestError &&
+          (err.httpStatus === 402 ||
+            err.errorCode === "SellerGasPaused" ||
+            err.errorCode === "VaultPaused")
+        ) {
+          setErrorStatus(402);
+          setErrorMsg(null);
+          setPhase("PAUSED");
+          return;
+        }
         setErrorStatus(
           err instanceof CheckoutRequestError ? err.httpStatus : null
         );
@@ -311,6 +327,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
       !session?.expires_at ||
       phase === "UNLOCKED" ||
       phase === "EXPIRED" ||
+      phase === "PAUSED" ||
       phase === "FAILED"
     ) {
       return;
@@ -602,7 +619,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
     );
   }
 
-  if (!link.is_active) {
+  if (!link.is_active || phase === "PAUSED") {
     return (
       <div className="relative mx-auto w-full max-w-[440px]">
         <div className="vault-card relative overflow-hidden rounded-2xl p-6 sm:p-8">
@@ -629,9 +646,9 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
             </div>
 
             <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-4 text-xs leading-relaxed text-[#A1A1AA]">
-              New checkouts for this link are temporarily paused by the seller.
-              If you already unlocked this vault earlier, your permanent receipt
-              link continues to work normally.
+              This vault&apos;s checkout is temporarily paused by the seller.
+              Please check back shortly. If you already unlocked this vault
+              earlier, your permanent receipt link continues to work normally.
             </div>
 
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5 text-xs text-[#71717A]">
@@ -1032,6 +1049,26 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
               {/* Phase: LOCKED */}
               {!isSessionExpired && phase === "LOCKED" && session && (
                 <div className="space-y-4">
+                  {/* Seller-Verified Mode Expectation Strip */}
+                  {(session.approval_mode === "MANUAL" ||
+                    link.approval_mode === "MANUAL") && (
+                    <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-3.5 py-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
+                        <Clock
+                          className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]"
+                          strokeWidth={1.5}
+                        />
+                        <span>
+                          Seller-Verified UPI • Usually unlocks in 1–5 mins
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-amber-200/80">
+                        1. Pay exact amount via UPI QR · 2. Submit 12-digit UTR ·
+                        3. Instant unlock once seller taps Confirm
+                      </p>
+                    </div>
+                  )}
+
                   {/* QR Well */}
                   <div className="flex flex-col items-center rounded-xl border border-white/[0.08] bg-[#18181B] p-5">
                     <div

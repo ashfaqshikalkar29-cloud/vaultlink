@@ -14,7 +14,7 @@ export function PlgFooter({ compact = false }: PlgFooterProps) {
       }
     >
       <p className="font-mono-tabular text-[11px] text-[#71717A]">
-        0% Commission · Instant UPI Delivery · Powered by AvighnaLink
+        Flat 8% Fee · ₹0/month · No KYC · Powered by AvighnaLink
       </p>
       <div className="mt-1.5">
         <Link

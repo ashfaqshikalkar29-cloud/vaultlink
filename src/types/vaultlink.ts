@@ -193,3 +193,34 @@ export interface UnlockedPayload {
   feedback_reason: FeedbackReason | null;
   feedback_submitted_at: string | null;
 }
+
+export interface GasLedgerEntry {
+  id: string;
+  amount_paise: number;
+  balance_after_paise: number | null;
+  entry_type: string;
+  description: string;
+  created_at: string;
+}
+
+export interface ConnectedSellerWallet {
+  exists?: boolean;
+  external_seller_id?: string;
+  balance_paise: number;
+  tier: number | string;
+  tier_label?: string;
+  promo_status: string | null;
+  checkout_paused: boolean;
+  overdraft_grace_expires_at: string | null;
+  overdraft_overdue?: boolean;
+  ledger: GasLedgerEntry[];
+}
+
+export interface SellerTopupSession {
+  order_id: string;
+  checkout_url: string;
+  base_amount_paise: number;
+  exact_payable_paise: number;
+  surge_paise: number;
+  expires_at: string;
+}

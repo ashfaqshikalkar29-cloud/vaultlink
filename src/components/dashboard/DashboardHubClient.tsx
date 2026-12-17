@@ -7,8 +7,10 @@ import {
   ArrowUpRight,
   Bookmark,
   CheckCircle2,
+  ChevronDown,
   Download,
   ExternalLink,
+  Flame,
   Globe,
   Loader2,
   Pause,
@@ -17,6 +19,7 @@ import {
   Plus,
   QrCode,
   Receipt,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Wallet,
@@ -30,8 +33,10 @@ import {
 } from "@/lib/pricing";
 import { CopyButton } from "@/components/ui/CopyButton";
 import type {
+  ConnectedSellerWallet,
   DashboardReceiptItem,
   DashboardVaultItem,
+  SellerTopupSession,
   VaultSellerRecord,
 } from "@/types/vaultlink";
 
@@ -108,6 +113,36 @@ export function DashboardHubClient({
   const [claimSuccessMsg, setClaimSuccessMsg] = useState<string | null>(null);
   const [claimErrorMsg, setClaimErrorMsg] = useState<string | null>(null);
 
+  // AvighnaLink Gas Wallet & Refill state (read-through proxy; zero local wallet math)
+  const [wallet, setWallet] = useState<ConnectedSellerWallet | null>(null);
+  const [walletLoading, setWalletLoading] = useState(true);
+  const [walletError, setWalletError] = useState<string | null>(null);
+  const [refillOpen, setRefillOpen] = useState(false);
+  const [refillRupees, setRefillRupees] = useState("50");
+  const [creatingTopup, setCreatingTopup] = useState(false);
+  const [topupError, setTopupError] = useState<string | null>(null);
+  const [topupSession, setTopupSession] = useState<SellerTopupSession | null>(
+    null
+  );
+
+  async function fetchGasWallet() {
+    setWalletLoading(true);
+    setWalletError(null);
+    try {
+      const res = await fetch("/api/sellers/wallet", { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setWalletError(data.message || "Could not load AvighnaLink gas wallet.");
+        return;
+      }
+      setWallet(data as ConnectedSellerWallet);
+    } catch {
+      setWalletError("Network error loading AvighnaLink gas wallet.");
+    } finally {
+      setWalletLoading(false);
+    }
+  }
+
   useEffect(() => {
     if (typeof window !== "undefined") {
       setOrigin(
@@ -116,7 +151,59 @@ export function DashboardHubClient({
           "https://vaultlink-pay.vercel.app"
       );
     }
+    fetchGasWallet();
   }, []);
+
+  function openRefillModal() {
+    const suggestedRupees =
+      wallet && wallet.balance_paise < -5000
+        ? Math.max(50, Math.ceil(Math.abs(wallet.balance_paise) / 100))
+        : 50;
+    setRefillRupees(String(suggestedRupees));
+    setTopupError(null);
+    setTopupSession(null);
+    setRefillOpen(true);
+  }
+
+  async function handleStartTopup(e: React.FormEvent) {
+    e.preventDefault();
+    setTopupError(null);
+
+    const parsedRupees = Number.parseFloat(refillRupees);
+    const amountPaise = Math.round(parsedRupees * 100);
+    if (
+      !Number.isFinite(parsedRupees) ||
+      amountPaise < 5000 ||
+      amountPaise > 1000000
+    ) {
+      setTopupError("Enter a refill amount between ₹50 and ₹10,000.");
+      return;
+    }
+
+    setCreatingTopup(true);
+    try {
+      const res = await fetch("/api/sellers/wallet/topup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount_paise: amountPaise }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.checkout_url) {
+        setTopupError(data.message || "Failed to generate gas refill checkout.");
+        return;
+      }
+
+      const sessionData = data as SellerTopupSession;
+      setTopupSession(sessionData);
+      if (typeof window !== "undefined") {
+        window.open(sessionData.checkout_url, "_blank", "noopener,noreferrer");
+      }
+    } catch {
+      setTopupError("Network error creating refill session.");
+    } finally {
+      setCreatingTopup(false);
+    }
+  }
 
   const resolvedOrigin =
     origin || getConfiguredAppOrigin() || "https://vaultlink-pay.vercel.app";
@@ -452,12 +539,167 @@ export function DashboardHubClient({
             </div>
             <div className="vault-card rounded-2xl p-5">
               <div className="text-xs font-medium text-[#71717A]">
-                Total Earned · 0% Commission
+                Total Earned · Flat 8% Gas Fee
               </div>
               <div className="mt-2 font-mono-tabular text-2xl font-semibold text-[#10B981]">
                 {formatInrFromPaise(stats.totalEarnedPaise)}
               </div>
             </div>
+          </div>
+
+          {/* AvighnaLink Connected Seller Gas Wallet Card */}
+          <div className="vault-card rounded-2xl p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA]">
+                    <Flame className="h-4 w-4 text-[#10B981]" strokeWidth={1.5} />
+                    <span>AvighnaLink Gas Wallet</span>
+                  </span>
+
+                  {wallet && (
+                    <span className="rounded-full border border-white/[0.08] bg-[#18181B] px-2.5 py-0.5 font-mono-tabular text-[11px] text-[#A1A1AA]">
+                      {wallet.tier_label ||
+                        (wallet.tier === 1 ||
+                        String(wallet.tier).includes("1") ||
+                        String(wallet.tier).toUpperCase().includes("VERIFIED")
+                          ? "Tier 1 · Verified (72h Grace)"
+                          : "Tier 0 · Starter")}
+                    </span>
+                  )}
+
+                  {wallet?.checkout_paused && (
+                    <span className="rounded-full border border-red-500/35 bg-red-500/10 px-2.5 py-0.5 font-mono-tabular text-[10px] font-medium uppercase tracking-wider text-red-400">
+                      CHECKOUT PAUSED
+                    </span>
+                  )}
+                </div>
+
+                {walletLoading ? (
+                  <div className="h-8 w-36 animate-pulse rounded-lg bg-[#18181B]" />
+                ) : walletError ? (
+                  <p className="text-xs text-red-300">{walletError}</p>
+                ) : wallet ? (
+                  <div
+                    className={`font-mono-tabular text-2xl font-semibold ${
+                      wallet.balance_paise <= 0
+                        ? "text-red-400"
+                        : "text-[#10B981]"
+                    }`}
+                  >
+                    {formatInrFromPaise(wallet.balance_paise)}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={fetchGasWallet}
+                  disabled={walletLoading}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#18181B] px-3 text-xs font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98] disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${walletLoading ? "animate-spin" : ""}`}
+                    strokeWidth={1.5}
+                  />
+                  <span>Refresh</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={openRefillModal}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#10B981] px-3.5 text-xs font-semibold text-[#041E14] transition-all duration-150 hover:bg-[#059669] active:scale-[0.98]"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>Refill Gas</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Dynamic Wallet Status Notices */}
+            {!walletLoading && wallet && (
+              <div className="mt-4 space-y-2.5">
+                {wallet.promo_status === "INCOMPLETE_IDENTITY" && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs text-amber-200">
+                    <span>
+                      Add UPI VPA + Connect Telegram to unlock ₹25.00 Starter Gas.
+                    </span>
+                    <Link
+                      href="/create"
+                      className="font-medium text-[#10B981] hover:underline"
+                    >
+                      Complete Setup →
+                    </Link>
+                  </div>
+                )}
+
+                {wallet.checkout_paused && (
+                  <div className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-red-400" strokeWidth={1.5} />
+                    <span>
+                      New checkouts paused — refill gas to resume instantly.
+                    </span>
+                  </div>
+                )}
+
+                {!wallet.checkout_paused && wallet.overdraft_grace_expires_at && (
+                  <div className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2.5 text-xs text-amber-200">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-[#F59E0B]" strokeWidth={1.5} />
+                    <span>
+                      72h verified grace active — refill before expiry to avoid
+                      1.3x overdue penalty.
+                    </span>
+                  </div>
+                )}
+
+                {wallet.ledger && wallet.ledger.length > 0 && (
+                  <details className="rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5">
+                    <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA]">
+                      <span>Recent Gas Activity ({Math.min(5, wallet.ledger.length)})</span>
+                      <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </summary>
+                    <div className="mt-3 divide-y divide-white/[0.06] border-t border-white/[0.06] pt-2">
+                      {wallet.ledger.slice(0, 5).map((entry) => {
+                        const isCredit = entry.amount_paise >= 0;
+                        return (
+                          <div
+                            key={entry.id}
+                            className="flex items-center justify-between gap-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-[#FAFAFA]">
+                                {entry.description}
+                              </div>
+                              <div className="font-mono-tabular text-[11px] text-[#71717A]">
+                                {formatDateIst(entry.created_at)}
+                              </div>
+                            </div>
+                            <div className="shrink-0 text-right font-mono-tabular">
+                              <div
+                                className={
+                                  isCredit
+                                    ? "font-medium text-[#10B981]"
+                                    : "text-[#A1A1AA]"
+                                }
+                              >
+                                {isCredit ? "+" : ""}
+                                {formatInrFromPaise(entry.amount_paise)}
+                              </div>
+                              {entry.balance_after_paise !== null && (
+                                <div className="text-[10px] text-[#71717A]">
+                                  Bal {formatInrFromPaise(entry.balance_after_paise)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </details>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Action Toolbar + Payout Identity Strip */}
@@ -508,7 +750,8 @@ export function DashboardHubClient({
               </h2>
               <p className="mx-auto mt-1.5 max-w-md text-sm text-[#A1A1AA]">
                 Wrap any Drive folder, Notion template, Figma file, or private
-                URL behind a 0%-commission instant UPI paywall.
+                URL behind an instant UPI paywall with a flat 8% gas fee and
+                ₹0/month.
               </p>
               <Link
                 href="/create"
@@ -860,6 +1103,189 @@ export function DashboardHubClient({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Refill Gas Wallet Modal */}
+      {refillOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="refill-gas-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <div className="vault-card relative w-full max-w-md rounded-2xl p-6">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-4">
+              <div>
+                <h2
+                  id="refill-gas-title"
+                  className="font-display text-lg font-semibold tracking-[-0.02em] text-[#FAFAFA]"
+                >
+                  Refill AvighnaLink Gas
+                </h2>
+                <p className="text-xs text-[#71717A]">
+                  Credits exact refill amount to your gas wallet once verified.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRefillOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#18181B] text-[#A1A1AA] hover:text-[#FAFAFA]"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+            </div>
+
+            {topupSession ? (
+              <div className="mt-5 space-y-4">
+                <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs">
+                  <div className="font-medium text-[#10B981]">
+                    Top-Up Session Ready
+                  </div>
+                  <div className="flex items-center justify-between text-[#FAFAFA]">
+                    <span>Gas Credit Amount</span>
+                    <span className="font-mono-tabular">
+                      {formatInrFromPaise(topupSession.base_amount_paise)}
+                    </span>
+                  </div>
+                  {topupSession.surge_paise > 0 && (
+                    <div className="flex items-center justify-between text-[#A1A1AA]">
+                      <span>Unique Match Paise</span>
+                      <span className="font-mono-tabular">
+                        +{formatInrFromPaise(topupSession.surge_paise)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between border-t border-white/[0.08] pt-2 font-semibold text-[#FAFAFA]">
+                    <span>Exact UPI Payable</span>
+                    <span className="font-mono-tabular text-[#10B981]">
+                      {formatInrFromPaise(topupSession.exact_payable_paise)}
+                    </span>
+                  </div>
+                </div>
+
+                <a
+                  href={topupSession.checkout_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#10B981] text-xs font-semibold text-[#041E14] transition-all hover:bg-[#059669] active:scale-[0.98]"
+                >
+                  <span>Open UPI Refill Checkout</span>
+                  <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </a>
+
+                <p className="text-center text-[11px] text-[#71717A]">
+                  Credits exact refill amount to your gas wallet once verified.
+                </p>
+
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await fetchGasWallet();
+                      setRefillOpen(false);
+                    }}
+                    className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/[0.12] bg-[#18181B] text-xs font-medium text-[#FAFAFA] hover:border-white/[0.2]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    <span>Refresh Balance</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTopupSession(null)}
+                    className="h-10 rounded-xl border border-white/[0.08] bg-[#18181B] px-4 text-xs text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  >
+                    Back
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleStartTopup} className="mt-5 space-y-4">
+                <div className="grid grid-cols-3 gap-2">
+                  {[50, 100, 250].map((preset) => {
+                    const active = Number(refillRupees) === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setRefillRupees(String(preset))}
+                        className={`h-10 rounded-xl border font-mono-tabular text-xs font-medium transition-all active:scale-[0.98] ${
+                          active
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-[#10B981]"
+                            : "border-white/[0.08] bg-[#18181B] text-[#A1A1AA] hover:border-white/[0.16] hover:text-[#FAFAFA]"
+                        }`}
+                      >
+                        ₹{preset}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="refill-gas-amount"
+                    className="mb-1.5 flex items-center justify-between text-xs font-medium text-[#A1A1AA]"
+                  >
+                    <span>Custom Amount (INR)</span>
+                    <span className="font-mono-tabular text-[11px] text-[#71717A]">
+                      Min ₹50
+                    </span>
+                  </label>
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 font-mono-tabular text-sm text-[#71717A]">
+                      ₹
+                    </span>
+                    <input
+                      id="refill-gas-amount"
+                      type="number"
+                      min={50}
+                      max={10000}
+                      step="1"
+                      required
+                      value={refillRupees}
+                      onChange={(e) => setRefillRupees(e.target.value)}
+                      className="h-10 w-full rounded-xl border border-white/[0.08] bg-[#18181B] pl-8 pr-3.5 font-mono-tabular text-sm text-[#FAFAFA] outline-none focus:border-white/[0.16]"
+                    />
+                  </div>
+                </div>
+
+                {topupError && (
+                  <div className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                    <span>{topupError}</span>
+                  </div>
+                )}
+
+                <div className="flex gap-2.5 pt-1">
+                  <button
+                    type="submit"
+                    disabled={creatingTopup}
+                    className="flex h-10 flex-1 items-center justify-center gap-2 rounded-xl bg-[#10B981] text-xs font-semibold text-[#041E14] transition-all hover:bg-[#059669] active:scale-[0.98] disabled:opacity-60"
+                  >
+                    {creatingTopup ? (
+                      <>
+                        <Loader2
+                          className="h-3.5 w-3.5 animate-spin"
+                          strokeWidth={1.5}
+                        />
+                        <span>Creating Checkout...</span>
+                      </>
+                    ) : (
+                      <span>Continue to UPI Checkout</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRefillOpen(false)}
+                    className="h-10 rounded-xl border border-white/[0.08] bg-[#18181B] px-4 text-xs font-medium text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
 

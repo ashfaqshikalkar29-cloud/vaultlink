@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedSellerContext, getAuthenticatedUser } from "@/lib/auth";
-import { upsertSellerProfile } from "@/lib/db";
+import {
+  getSellerByUserId,
+  getTelegramBindSessionForUser,
+  upsertSellerProfile,
+} from "@/lib/db";
 import { UPI_VPA_REGEX } from "@/lib/pricing";
 import type { ApprovalMode } from "@/types/vaultlink";
 
@@ -98,13 +102,55 @@ export async function PUT(request: NextRequest) {
     }
     const defaultApprovalMode = rawMode as ApprovalMode;
 
+    const existingSeller = await getSellerByUserId(user.id);
+
+    const bindSessionId =
+      typeof body.telegram_bind_session_id === "string"
+        ? body.telegram_bind_session_id.trim()
+        : "";
+
+    let telegramChatId: string | null = null;
+
+    if (bindSessionId) {
+      const bindLookup = await getTelegramBindSessionForUser(
+        bindSessionId,
+        user.id
+      );
+      if (
+        bindLookup.found &&
+        !bindLookup.forbidden &&
+        bindLookup.session?.status === "CONNECTED" &&
+        bindLookup.session.telegram_chat_id
+      ) {
+        telegramChatId = bindLookup.session.telegram_chat_id;
+      }
+    }
+
     const rawChatId =
       typeof body.telegram_chat_id === "string"
         ? body.telegram_chat_id.trim()
         : body.telegram_chat_id !== null && body.telegram_chat_id !== undefined
         ? String(body.telegram_chat_id).trim()
         : "";
-    const telegramChatId = rawChatId ? rawChatId : null;
+
+    if (!telegramChatId && rawChatId) {
+      if (!TELEGRAM_CHAT_ID_REGEX.test(rawChatId)) {
+        return NextResponse.json(
+          {
+            error: "ValidationError",
+            field: "telegram_chat_id",
+            message:
+              "Telegram Chat ID must be numeric (e.g. 584920192). Use 1-Click Connect or message @avighnalink_alerts_bot.",
+          },
+          { status: 400 }
+        );
+      }
+      telegramChatId = rawChatId;
+    }
+
+    if (!telegramChatId && !body.clear_telegram && existingSeller?.telegram_chat_id) {
+      telegramChatId = existingSeller.telegram_chat_id;
+    }
 
     if (defaultApprovalMode === "MANUAL" && !telegramChatId) {
       return NextResponse.json(
@@ -112,19 +158,7 @@ export async function PUT(request: NextRequest) {
           error: "ValidationError",
           field: "telegram_chat_id",
           message:
-            "Telegram Chat ID is required for MANUAL 1-tap approval mode",
-        },
-        { status: 400 }
-      );
-    }
-
-    if (telegramChatId && !TELEGRAM_CHAT_ID_REGEX.test(telegramChatId)) {
-      return NextResponse.json(
-        {
-          error: "ValidationError",
-          field: "telegram_chat_id",
-          message:
-            "Telegram Chat ID must be numeric (e.g. 584920192). Message @avighnalink_alerts_bot to get yours.",
+            "Connect Telegram (or enter a manual Chat ID) for Manual 1-Tap approval mode.",
         },
         { status: 400 }
       );

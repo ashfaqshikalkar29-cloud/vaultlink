@@ -15,6 +15,7 @@ import {
   Globe,
   Loader2,
   Lock,
+  PauseCircle,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -32,6 +33,7 @@ import {
 import { CopyButton } from "@/components/ui/CopyButton";
 import { PlgFooter } from "@/components/ui/PlgFooter";
 import { DeliveryFeedbackCard } from "@/components/feedback/DeliveryFeedbackCard";
+import { SaveReceiptButton } from "@/components/receipt/SaveReceiptButton";
 import type {
   CheckoutSessionPayload,
   PublicVaultLink,
@@ -223,7 +225,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
 
   // Resume stored session on mount or initialize fresh checkout
   useEffect(() => {
-    if (link.is_frozen) return;
+    if (link.is_frozen || !link.is_active) return;
     let cancelled = false;
 
     async function boot() {
@@ -301,7 +303,7 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
     return () => {
       cancelled = true;
     };
-  }, [fetchUnlockPayload, link.is_frozen, startFreshCheckout, storageKey]);
+  }, [fetchUnlockPayload, link.is_active, link.is_frozen, startFreshCheckout, storageKey]);
 
   // Countdown timer synced to session.expires_at
   useEffect(() => {
@@ -584,6 +586,52 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
             <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-4 text-xs leading-relaxed text-red-200">
               {link.freeze_reason ||
                 "This vault link has been automatically frozen due to verified buyer safety reports."}
+            </div>
+
+            <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5 text-xs text-[#71717A]">
+              <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span className="font-mono-tabular">
+                {link.destination_domain}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <PlgFooter />
+      </div>
+    );
+  }
+
+  if (!link.is_active) {
+    return (
+      <div className="relative mx-auto w-full max-w-[440px]">
+        <div className="vault-card relative overflow-hidden rounded-2xl p-6 sm:p-8">
+          <div className="space-y-5">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-4">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.12] bg-[#18181B] text-[#A1A1AA]">
+                  <PauseCircle className="h-4 w-4" strokeWidth={1.5} />
+                </span>
+                <span className="font-mono-tabular text-xs text-[#71717A]">
+                  {displayHost}/{link.slug}
+                </span>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-[#18181B] px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium uppercase tracking-wider text-[#A1A1AA]">
+                PAUSED
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <h1 className="font-display text-xl font-semibold tracking-[-0.03em] text-[#FAFAFA]">
+                Vault Temporarily Paused
+              </h1>
+              <p className="text-sm text-[#A1A1AA]">{link.title}</p>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.08] bg-[#18181B] p-4 text-xs leading-relaxed text-[#A1A1AA]">
+              New checkouts for this link are temporarily paused by the seller.
+              If you already unlocked this vault earlier, your permanent receipt
+              link continues to work normally.
             </div>
 
             <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 py-2.5 text-xs text-[#71717A]">
@@ -1414,6 +1462,12 @@ export function VaultPaywallClient({ link }: VaultPaywallClientProps) {
                   />
                 </div>
               </div>
+
+              <SaveReceiptButton
+                orderCode={unlocked.order_code}
+                initialIsClaimed={unlocked.is_claimed}
+                initialClaimedByCurrentUser={unlocked.claimed_by_current_user}
+              />
 
               {/* 4. Post-PAID Delivery Verification & Trust Feedback */}
               <DeliveryFeedbackCard

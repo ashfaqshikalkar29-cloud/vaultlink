@@ -1,5 +1,9 @@
 import crypto from "node:crypto";
-import type { ApprovalMode, OrderStatus } from "@/types/vaultlink";
+import type {
+  ApprovalMode,
+  OrderStatus,
+  TelegramBindSessionStatus,
+} from "@/types/vaultlink";
 
 const VPA_REGEX = /^[\w.\-]+@[\w.\-]+$/;
 const UUID_REGEX =
@@ -188,6 +192,7 @@ export interface CreateAvighnaLinkSessionParams {
   approvalMode?: ApprovalMode;
   onBehalfOf?: string | null;
   telegramChatId?: string | null;
+  itemTitle?: string;
 }
 
 export interface AvighnaLinkSessionResult {
@@ -304,12 +309,14 @@ export async function createAvighnaLinkSession(
     approval_mode: resolvedApprovalMode,
     expires_in_seconds: 300,
     metadata: {
-      source: "vaultlink_v11",
+      source: "vaultlink_v111",
       order_code: params.orderCode,
       vault_order_code: params.orderCode,
       slug: params.slug,
       vault_slug: params.slug,
       seller_avighnalink_id: sellerId,
+      seller_name: resolvedPayeeName,
+      item_title: params.itemTitle?.trim() || params.title.trim(),
       ...(params.telegramChatId?.trim()
         ? { telegram_chat_id: params.telegramChatId.trim() }
         : {}),
@@ -684,5 +691,207 @@ export async function submitUtrToAvighnaLink(
       message:
         err instanceof Error ? err.message : "Could not reach AvighnaLink",
     };
+  }
+}
+
+export interface AvighnaTelegramBindResult {
+  session_id: string;
+  connect_url: string;
+  expires_at: string;
+}
+
+export async function createTelegramBindSession(params: {
+  sellerUserId: string;
+  sellerName?: string | null;
+}): Promise<AvighnaTelegramBindResult> {
+  const baseUrl = getAvighnaLinkBaseUrl();
+  const apiKey = process.env.AVIGHNALINK_API_KEY?.trim() || "";
+
+  if (!apiKey || apiKey.includes("your_api_key")) {
+    throw new AvighnaLinkUpstreamError(
+      502,
+      "AVIGHNALINK_API_KEY is not configured on the server"
+    );
+  }
+
+  const endpoint = `${baseUrl}/api/v1/telegram/bind-session`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        prefix: "vl_",
+        seller_user_id: params.sellerUserId,
+        seller_name: params.sellerName?.trim() || undefined,
+        metadata: {
+          source: "vaultlink_v111",
+          seller_user_id: params.sellerUserId,
+          seller_name: params.sellerName?.trim() || undefined,
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text().catch(() => "");
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok) {
+      const upstreamMsg =
+        parsed.message || parsed.error || `HTTP ${res.status} from AvighnaLink`;
+      throw new AvighnaLinkUpstreamError(
+        502,
+        `AvighnaLink 1-Click Telegram bind unavailable (${res.status}): ${String(upstreamMsg)}`,
+        rawText
+      );
+    }
+
+    const inner = unwrapOrderPayload(parsed);
+    const sessionId = String(inner.session_id ?? inner.id ?? "").trim();
+    const startToken = String(
+      inner.start_token ?? inner.token ?? sessionId
+    ).trim();
+    const rawConnectUrl =
+      inner.connect_url ||
+      inner.bot_url ||
+      inner.deep_link ||
+      inner.url ||
+      (startToken
+        ? `https://t.me/avighnalink_alerts_bot?start=${encodeURIComponent(
+            startToken.startsWith("vl_") ? startToken : `vl_${startToken}`
+          )}`
+        : "");
+    const connectUrl = String(rawConnectUrl || "").trim();
+
+    if (!sessionId || !connectUrl) {
+      throw new AvighnaLinkUpstreamError(
+        502,
+        "AvighnaLink returned an incomplete Telegram bind session response"
+      );
+    }
+
+    return {
+      session_id: sessionId,
+      connect_url: connectUrl,
+      expires_at: String(
+        inner.expires_at || new Date(Date.now() + 5 * 60 * 1000).toISOString()
+      ),
+    };
+  } catch (err) {
+    if (err instanceof AvighnaLinkUpstreamError) throw err;
+    const msg =
+      err instanceof Error ? err.message : "Could not reach AvighnaLink";
+    throw new AvighnaLinkUpstreamError(
+      502,
+      `AvighnaLink Telegram bind request failed: ${msg}`
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface AvighnaTelegramPollResult {
+  status: TelegramBindSessionStatus;
+  telegram_chat_id: string | null;
+}
+
+export async function pollTelegramBindSession(
+  sessionId: string
+): Promise<AvighnaTelegramPollResult> {
+  const baseUrl = getAvighnaLinkBaseUrl();
+  const apiKey = process.env.AVIGHNALINK_API_KEY?.trim() || "";
+
+  if (!apiKey || apiKey.includes("your_api_key")) {
+    throw new AvighnaLinkUpstreamError(
+      502,
+      "AVIGHNALINK_API_KEY is not configured on the server"
+    );
+  }
+
+  const endpoint = `${baseUrl}/api/v1/telegram/bind-session/${encodeURIComponent(
+    sessionId
+  )}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text().catch(() => "");
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok) {
+      const upstreamMsg =
+        parsed.message || parsed.error || `HTTP ${res.status}`;
+      throw new AvighnaLinkUpstreamError(
+        502,
+        `AvighnaLink Telegram session poll failed (${res.status}): ${String(upstreamMsg)}`,
+        rawText
+      );
+    }
+
+    const inner = unwrapOrderPayload(parsed);
+    const rawStatus = String(inner.status || "PENDING")
+      .trim()
+      .toUpperCase();
+    const rawChatId = inner.telegram_chat_id ?? inner.chat_id ?? null;
+    const chatId =
+      rawChatId !== null && rawChatId !== undefined && String(rawChatId).trim()
+        ? String(rawChatId).trim()
+        : null;
+
+    if (
+      rawStatus === "CONNECTED" ||
+      rawStatus === "BOUND" ||
+      rawStatus === "COMPLETED" ||
+      rawStatus === "VERIFIED"
+    ) {
+      return {
+        status: chatId ? "CONNECTED" : "PENDING",
+        telegram_chat_id: chatId,
+      };
+    }
+
+    if (rawStatus === "EXPIRED") {
+      return { status: "EXPIRED", telegram_chat_id: null };
+    }
+
+    if (rawStatus === "FAILED") {
+      return { status: "FAILED", telegram_chat_id: null };
+    }
+
+    return { status: "PENDING", telegram_chat_id: null };
+  } catch (err) {
+    if (err instanceof AvighnaLinkUpstreamError) throw err;
+    const msg =
+      err instanceof Error ? err.message : "Could not reach AvighnaLink";
+    throw new AvighnaLinkUpstreamError(
+      502,
+      `AvighnaLink Telegram bind poll failed: ${msg}`
+    );
+  } finally {
+    clearTimeout(timer);
   }
 }

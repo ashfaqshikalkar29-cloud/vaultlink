@@ -3,16 +3,21 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { createSupabaseAdmin } from "@/lib/supabase";
 import {
+  calculateFeeBreakdown,
   DEFAULT_PLATFORM_FEE_BPS,
   extractDestinationDomain,
 } from "@/lib/pricing";
 import { generateOrderCode, generateSlug } from "@/lib/ids";
 import type {
   ApprovalMode,
+  DashboardReceiptItem,
+  DashboardVaultItem,
   FeedbackRating,
   FeedbackReason,
   OrderStatus,
   PublicVaultLink,
+  TelegramBindSessionRecord,
+  TelegramBindSessionStatus,
   VaultLinkRecord,
   VaultOrderRecord,
   VaultSellerRecord,
@@ -22,6 +27,7 @@ interface LocalDevStore {
   sellers: VaultSellerRecord[];
   links: VaultLinkRecord[];
   orders: VaultOrderRecord[];
+  telegram_bind_sessions: TelegramBindSessionRecord[];
 }
 
 const DEV_STORE_PATH = path.join(process.cwd(), ".vaultlink-dev.json");
@@ -64,6 +70,7 @@ function seedDefaultStore(): LocalDevStore {
       },
     ],
     orders: [],
+    telegram_bind_sessions: [],
   };
 }
 
@@ -77,6 +84,9 @@ function readLocalStore(): LocalDevStore {
           sellers: Array.isArray(parsed.sellers) ? parsed.sellers : [],
           links: parsed.links,
           orders: parsed.orders,
+          telegram_bind_sessions: Array.isArray(parsed.telegram_bind_sessions)
+            ? parsed.telegram_bind_sessions
+            : [],
         };
       }
     }
@@ -313,7 +323,6 @@ export async function getPublicVaultLinkBySlug(
       .from("vault_links")
       .select(PUBLIC_LINK_COLUMNS)
       .eq("slug", cleanSlug)
-      .eq("is_active", true)
       .maybeSingle();
 
     if (error || !data) return null;
@@ -321,9 +330,7 @@ export async function getPublicVaultLinkBySlug(
   }
 
   const store = readLocalStore();
-  const found = store.links.find(
-    (l) => l.slug.toLowerCase() === cleanSlug && l.is_active
-  );
+  const found = store.links.find((l) => l.slug.toLowerCase() === cleanSlug);
   return found ? toPublicVaultLink(found) : null;
 }
 
@@ -359,6 +366,7 @@ export async function getVaultLinkWithSellerForCheckout(slug: string): Promise<{
 
 export interface CreateVaultOrderInput {
   link_id: string;
+  buyer_user_id?: string | null;
   amount_paise: number;
   buyer_fee_paise: number;
   total_paid_paise: number;
@@ -378,6 +386,7 @@ export async function createVaultOrder(
         .insert({
           order_code,
           link_id: input.link_id,
+          buyer_user_id: input.buyer_user_id ?? null,
           amount_paise: input.amount_paise,
           buyer_fee_paise: input.buyer_fee_paise,
           total_paid_paise: input.total_paid_paise,
@@ -408,6 +417,7 @@ export async function createVaultOrder(
     id: crypto.randomUUID(),
     order_code,
     link_id: input.link_id,
+    buyer_user_id: input.buyer_user_id ?? null,
     amount_paise: input.amount_paise,
     buyer_fee_paise: input.buyer_fee_paise,
     total_paid_paise: input.total_paid_paise,
@@ -940,5 +950,677 @@ export async function getOrderReceiptBundle(
       order.status === "PAID"
         ? order.delivered_target_url || link.target_url
         : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// v1.1.1 Telegram Bind Session Ownership Tracking
+// ---------------------------------------------------------------------------
+
+export async function createTelegramBindSessionRecord(params: {
+  session_id: string;
+  seller_user_id: string;
+}): Promise<TelegramBindSessionRecord> {
+  const now = new Date().toISOString();
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("telegram_bind_sessions")
+      .upsert(
+        {
+          session_id: params.session_id,
+          seller_user_id: params.seller_user_id,
+          status: "PENDING",
+          telegram_chat_id: null,
+          updated_at: now,
+        },
+        { onConflict: "session_id" }
+      )
+      .select("*")
+      .single();
+
+    if (error || !data) {
+      throw new Error(
+        error?.message || "Failed to record Telegram bind session."
+      );
+    }
+    return data as TelegramBindSessionRecord;
+  }
+
+  const store = readLocalStore();
+  const record: TelegramBindSessionRecord = {
+    session_id: params.session_id,
+    seller_user_id: params.seller_user_id,
+    status: "PENDING",
+    telegram_chat_id: null,
+    created_at: now,
+    updated_at: now,
+  };
+  store.telegram_bind_sessions.unshift(record);
+  writeLocalStore(store);
+  return record;
+}
+
+export async function getTelegramBindSessionForUser(
+  sessionId: string,
+  sellerUserId: string
+): Promise<{
+  found: boolean;
+  forbidden: boolean;
+  session: TelegramBindSessionRecord | null;
+}> {
+  const cleanId = sessionId.trim();
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("telegram_bind_sessions")
+      .select("*")
+      .eq("session_id", cleanId)
+      .maybeSingle();
+
+    if (error || !data) {
+      return { found: false, forbidden: false, session: null };
+    }
+    const row = data as TelegramBindSessionRecord;
+    if (row.seller_user_id !== sellerUserId) {
+      return { found: true, forbidden: true, session: null };
+    }
+    return { found: true, forbidden: false, session: row };
+  }
+
+  const store = readLocalStore();
+  const found =
+    store.telegram_bind_sessions.find((s) => s.session_id === cleanId) || null;
+  if (!found) {
+    return { found: false, forbidden: false, session: null };
+  }
+  if (found.seller_user_id !== sellerUserId) {
+    return { found: true, forbidden: true, session: null };
+  }
+  return { found: true, forbidden: false, session: found };
+}
+
+export async function markTelegramBindSessionStatus(params: {
+  sessionId: string;
+  sellerUserId: string;
+  status: TelegramBindSessionStatus;
+  telegramChatId?: string | null;
+}): Promise<TelegramBindSessionRecord | null> {
+  const cleanId = params.sessionId.trim();
+  const now = new Date().toISOString();
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const payload: Record<string, unknown> = {
+      status: params.status,
+      updated_at: now,
+    };
+    if (params.telegramChatId !== undefined) {
+      payload.telegram_chat_id = params.telegramChatId;
+    }
+
+    const { data, error } = await supabase
+      .from("telegram_bind_sessions")
+      .update(payload)
+      .eq("session_id", cleanId)
+      .eq("seller_user_id", params.sellerUserId)
+      .select("*")
+      .maybeSingle();
+
+    if (params.status === "CONNECTED" && params.telegramChatId) {
+      await supabase
+        .from("vault_sellers")
+        .update({
+          telegram_chat_id: params.telegramChatId,
+          updated_at: now,
+        })
+        .eq("user_id", params.sellerUserId);
+    }
+
+    if (error || !data) return null;
+    return data as TelegramBindSessionRecord;
+  }
+
+  const store = readLocalStore();
+  const idx = store.telegram_bind_sessions.findIndex(
+    (s) => s.session_id === cleanId && s.seller_user_id === params.sellerUserId
+  );
+  if (idx < 0) return null;
+
+  store.telegram_bind_sessions[idx] = {
+    ...store.telegram_bind_sessions[idx],
+    status: params.status,
+    telegram_chat_id:
+      params.telegramChatId !== undefined
+        ? params.telegramChatId
+        : store.telegram_bind_sessions[idx].telegram_chat_id,
+    updated_at: now,
+  };
+
+  if (params.status === "CONNECTED" && params.telegramChatId) {
+    const sellerIdx = store.sellers.findIndex(
+      (s) => s.user_id === params.sellerUserId
+    );
+    if (sellerIdx >= 0) {
+      store.sellers[sellerIdx] = {
+        ...store.sellers[sellerIdx],
+        telegram_chat_id: params.telegramChatId,
+        updated_at: now,
+      };
+    }
+  }
+
+  writeLocalStore(store);
+  return store.telegram_bind_sessions[idx];
+}
+
+// ---------------------------------------------------------------------------
+// v1.1.1 Account Hub: Seller Owned Vaults, Safe Edit & Buyer Receipt Claiming
+// ---------------------------------------------------------------------------
+
+export async function getOwnedVaultsSummary(userId: string): Promise<{
+  seller: VaultSellerRecord | null;
+  vaults: DashboardVaultItem[];
+  stats: {
+    totalVaults: number;
+    totalPaidUnlocks: number;
+    totalEarnedPaise: number;
+  };
+}> {
+  const seller = await getSellerByUserId(userId);
+  if (!seller) {
+    return {
+      seller: null,
+      vaults: [],
+      stats: { totalVaults: 0, totalPaidUnlocks: 0, totalEarnedPaise: 0 },
+    };
+  }
+
+  const supabase = createSupabaseAdmin();
+  if (supabase) {
+    const { data: linkRows, error } = await supabase
+      .from("vault_links")
+      .select(PUBLIC_LINK_COLUMNS)
+      .eq("seller_id", seller.id)
+      .order("created_at", { ascending: false });
+
+    if (error || !linkRows || linkRows.length === 0) {
+      return {
+        seller,
+        vaults: [],
+        stats: { totalVaults: 0, totalPaidUnlocks: 0, totalEarnedPaise: 0 },
+      };
+    }
+
+    const publicLinks = linkRows as PublicVaultLink[];
+    const linkIds = publicLinks.map((l) => l.id);
+
+    const { data: paidOrders } = await supabase
+      .from("vault_orders")
+      .select("link_id, amount_paise, buyer_fee_paise")
+      .in("link_id", linkIds)
+      .eq("status", "PAID");
+
+    const orderAgg = new Map<string, { count: number; earnedPaise: number }>();
+    const linkMap = new Map(publicLinks.map((l) => [l.id, l]));
+
+    for (const o of paidOrders || []) {
+      const parent = linkMap.get(o.link_id);
+      if (!parent) continue;
+      const fees = calculateFeeBreakdown(
+        Number(o.amount_paise),
+        Number(o.buyer_fee_paise) > 0,
+        parent.platform_fee_bps
+      );
+      const prev = orderAgg.get(o.link_id) || { count: 0, earnedPaise: 0 };
+      orderAgg.set(o.link_id, {
+        count: prev.count + 1,
+        earnedPaise: prev.earnedPaise + fees.sellerNetPaise,
+      });
+    }
+
+    let totalPaidUnlocks = 0;
+    let totalEarnedPaise = 0;
+
+    const vaults: DashboardVaultItem[] = publicLinks.map((l) => {
+      const agg = orderAgg.get(l.id);
+      const paidUnlocksCount = agg
+        ? agg.count
+        : Number(l.verified_sales_count || 0);
+      const earnedPaise = agg ? agg.earnedPaise : 0;
+      totalPaidUnlocks += paidUnlocksCount;
+      totalEarnedPaise += earnedPaise;
+      return {
+        ...l,
+        paid_unlocks_count: paidUnlocksCount,
+        earned_paise: earnedPaise,
+      };
+    });
+
+    return {
+      seller,
+      vaults,
+      stats: {
+        totalVaults: vaults.length,
+        totalPaidUnlocks,
+        totalEarnedPaise,
+      },
+    };
+  }
+
+  const store = readLocalStore();
+  const owned = store.links
+    .filter((l) => l.seller_id === seller.id)
+    .sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+
+  let totalPaidUnlocks = 0;
+  let totalEarnedPaise = 0;
+
+  const vaults: DashboardVaultItem[] = owned.map((l) => {
+    const paid = store.orders.filter(
+      (o) => o.link_id === l.id && o.status === "PAID"
+    );
+    const earnedPaise = paid.reduce(
+      (sum, o) =>
+        sum +
+        calculateFeeBreakdown(
+          o.amount_paise,
+          o.buyer_fee_paise > 0,
+          l.platform_fee_bps
+        ).sellerNetPaise,
+      0
+    );
+    const paidCount = paid.length || l.verified_sales_count;
+    totalPaidUnlocks += paidCount;
+    totalEarnedPaise += earnedPaise;
+    return {
+      ...toPublicVaultLink(l),
+      paid_unlocks_count: paidCount,
+      earned_paise: earnedPaise,
+    };
+  });
+
+  return {
+    seller,
+    vaults,
+    stats: {
+      totalVaults: vaults.length,
+      totalPaidUnlocks,
+      totalEarnedPaise,
+    },
+  };
+}
+
+export async function updateOwnedVaultLink(params: {
+  slug: string;
+  userId: string;
+  title?: string;
+  price_paise?: number;
+  is_active?: boolean;
+  target_url?: string;
+  url_status_code?: number;
+  url_verified_at?: string;
+}): Promise<{
+  ok: boolean;
+  code?: "NOT_FOUND" | "FORBIDDEN" | "FROZEN_LOCKED" | "SERVER_ERROR";
+  message?: string;
+  link?: PublicVaultLink;
+}> {
+  const cleanSlug = params.slug.trim().toLowerCase();
+  const seller = await getSellerByUserId(params.userId);
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const { data: existing, error: fetchErr } = await supabase
+      .from("vault_links")
+      .select("id, seller_id, is_frozen")
+      .eq("slug", cleanSlug)
+      .maybeSingle();
+
+    if (fetchErr || !existing) {
+      return { ok: false, code: "NOT_FOUND", message: "Vault link not found." };
+    }
+
+    if (!seller || existing.seller_id !== seller.id) {
+      return {
+        ok: false,
+        code: "FORBIDDEN",
+        message: "You do not have permission to edit this vault link.",
+      };
+    }
+
+    if (existing.is_frozen && params.is_active === true) {
+      return {
+        ok: false,
+        code: "FROZEN_LOCKED",
+        message:
+          "Frozen vaults cannot be resumed by the seller due to buyer safety reports.",
+      };
+    }
+
+    const updateFields: Record<string, unknown> = {};
+    if (params.title !== undefined) updateFields.title = params.title;
+    if (params.price_paise !== undefined)
+      updateFields.price_paise = params.price_paise;
+    if (params.is_active !== undefined) updateFields.is_active = params.is_active;
+    if (params.target_url !== undefined) {
+      updateFields.target_url = params.target_url;
+      updateFields.destination_domain = extractDestinationDomain(
+        params.target_url
+      );
+      if (params.url_status_code !== undefined) {
+        updateFields.url_status_code = params.url_status_code;
+      }
+      if (params.url_verified_at !== undefined) {
+        updateFields.url_verified_at = params.url_verified_at;
+      }
+    }
+
+    const { data: updated, error: updErr } = await supabase
+      .from("vault_links")
+      .update(updateFields)
+      .eq("id", existing.id)
+      .eq("seller_id", seller.id)
+      .select(PUBLIC_LINK_COLUMNS)
+      .single();
+
+    if (updErr || !updated) {
+      return {
+        ok: false,
+        code: "SERVER_ERROR",
+        message: updErr?.message || "Failed to update vault link.",
+      };
+    }
+
+    return { ok: true, link: updated as PublicVaultLink };
+  }
+
+  const store = readLocalStore();
+  const idx = store.links.findIndex((l) => l.slug.toLowerCase() === cleanSlug);
+  if (idx < 0) {
+    return { ok: false, code: "NOT_FOUND", message: "Vault link not found." };
+  }
+  const existing = store.links[idx];
+  if (!seller || existing.seller_id !== seller.id) {
+    return {
+      ok: false,
+      code: "FORBIDDEN",
+      message: "You do not have permission to edit this vault link.",
+    };
+  }
+  if (existing.is_frozen && params.is_active === true) {
+    return {
+      ok: false,
+      code: "FROZEN_LOCKED",
+      message:
+        "Frozen vaults cannot be resumed by the seller due to buyer safety reports.",
+    };
+  }
+
+  store.links[idx] = {
+    ...existing,
+    ...(params.title !== undefined ? { title: params.title } : {}),
+    ...(params.price_paise !== undefined
+      ? { price_paise: params.price_paise }
+      : {}),
+    ...(params.is_active !== undefined ? { is_active: params.is_active } : {}),
+    ...(params.target_url !== undefined
+      ? {
+          target_url: params.target_url,
+          destination_domain: extractDestinationDomain(params.target_url),
+          url_status_code: params.url_status_code ?? existing.url_status_code,
+          url_verified_at: params.url_verified_at ?? existing.url_verified_at,
+        }
+      : {}),
+  };
+  writeLocalStore(store);
+  return { ok: true, link: toPublicVaultLink(store.links[idx]) };
+}
+
+export async function getClaimedReceiptsForBuyer(
+  userId: string
+): Promise<DashboardReceiptItem[]> {
+  const supabase = createSupabaseAdmin();
+
+  if (supabase) {
+    const { data: orders, error } = await supabase
+      .from("vault_orders")
+      .select(
+        "order_code, link_id, amount_paise, buyer_fee_paise, total_paid_paise, utr, paid_at, created_at, delivered_target_url"
+      )
+      .eq("buyer_user_id", userId)
+      .eq("status", "PAID")
+      .order("paid_at", { ascending: false })
+      .order("created_at", { ascending: false });
+
+    if (error || !orders || orders.length === 0) {
+      return [];
+    }
+
+    const linkIds = Array.from(new Set(orders.map((o) => o.link_id)));
+    const { data: links } = await supabase
+      .from("vault_links")
+      .select("id, slug, title, destination_domain, target_url")
+      .in("id", linkIds);
+
+    const linkMap = new Map(
+      (links || []).map((l) => [
+        l.id,
+        l as {
+          id: string;
+          slug: string;
+          title: string;
+          destination_domain: string;
+          target_url: string;
+        },
+      ])
+    );
+
+    const items: DashboardReceiptItem[] = [];
+    for (const o of orders) {
+      const parent = linkMap.get(o.link_id);
+      const targetUrl = o.delivered_target_url || parent?.target_url || "";
+      if (!parent || !targetUrl) continue;
+      items.push({
+        order_code: o.order_code,
+        link_slug: parent.slug,
+        link_title: parent.title,
+        destination_domain: parent.destination_domain,
+        amount_paise: o.amount_paise,
+        buyer_fee_paise: o.buyer_fee_paise,
+        total_paid_paise: o.total_paid_paise,
+        utr: o.utr,
+        paid_at: o.paid_at,
+        created_at: o.created_at,
+        target_url: targetUrl,
+      });
+    }
+    return items;
+  }
+
+  const store = readLocalStore();
+  return store.orders
+    .filter((o) => o.buyer_user_id === userId && o.status === "PAID")
+    .sort(
+      (a, b) =>
+        new Date(b.paid_at || b.created_at).getTime() -
+        new Date(a.paid_at || a.created_at).getTime()
+    )
+    .map((o) => {
+      const parent = store.links.find((l) => l.id === o.link_id);
+      return {
+        order_code: o.order_code,
+        link_slug: parent?.slug || "",
+        link_title: parent?.title || "Unlocked Vault",
+        destination_domain: parent?.destination_domain || "external-link",
+        amount_paise: o.amount_paise,
+        buyer_fee_paise: o.buyer_fee_paise,
+        total_paid_paise: o.total_paid_paise,
+        utr: o.utr,
+        paid_at: o.paid_at,
+        created_at: o.created_at,
+        target_url: o.delivered_target_url || parent?.target_url || "",
+      };
+    })
+    .filter((item) => Boolean(item.target_url));
+}
+
+export async function claimPaidReceipt(params: {
+  orderCode: string;
+  userId: string;
+}): Promise<{
+  ok: boolean;
+  code?:
+    | "INVALID_FORMAT"
+    | "NOT_FOUND"
+    | "NOT_PAID"
+    | "ALREADY_CLAIMED"
+    | "SERVER_ERROR";
+  alreadyClaimedByYou?: boolean;
+  orderCode?: string;
+  message?: string;
+}> {
+  const cleanCode = params.orderCode.trim().toUpperCase();
+  if (!/^VL-[A-Z0-9]{4,12}$/.test(cleanCode)) {
+    return {
+      ok: false,
+      code: "INVALID_FORMAT",
+      message: "Enter a valid VaultLink order code (e.g. VL-8F3K9A).",
+    };
+  }
+
+  const supabase = createSupabaseAdmin();
+  if (supabase) {
+    const { data: order, error: fetchErr } = await supabase
+      .from("vault_orders")
+      .select("order_code, status, buyer_user_id")
+      .eq("order_code", cleanCode)
+      .maybeSingle();
+
+    if (fetchErr || !order) {
+      return {
+        ok: false,
+        code: "NOT_FOUND",
+        message: `Receipt ${cleanCode} was not found.`,
+      };
+    }
+
+    if (order.status !== "PAID") {
+      return {
+        ok: false,
+        code: "NOT_PAID",
+        message: "Only verified paid receipts can be claimed.",
+      };
+    }
+
+    if (order.buyer_user_id === params.userId) {
+      return {
+        ok: true,
+        alreadyClaimedByYou: true,
+        orderCode: order.order_code,
+      };
+    }
+
+    if (order.buyer_user_id && order.buyer_user_id !== params.userId) {
+      return {
+        ok: false,
+        code: "ALREADY_CLAIMED",
+        message: "This receipt is already linked to another account.",
+      };
+    }
+
+    // Atomic conditional claim guard prevents two simultaneous requests claiming same receipt
+    const { data: claimedRow, error: updErr } = await supabase
+      .from("vault_orders")
+      .update({ buyer_user_id: params.userId })
+      .eq("order_code", cleanCode)
+      .eq("status", "PAID")
+      .is("buyer_user_id", null)
+      .select("order_code, buyer_user_id")
+      .maybeSingle();
+
+    if (updErr) {
+      return {
+        ok: false,
+        code: "SERVER_ERROR",
+        message: updErr.message,
+      };
+    }
+
+    if (claimedRow) {
+      return {
+        ok: true,
+        alreadyClaimedByYou: false,
+        orderCode: claimedRow.order_code,
+      };
+    }
+
+    // Re-read after race condition
+    const { data: reread } = await supabase
+      .from("vault_orders")
+      .select("order_code, buyer_user_id")
+      .eq("order_code", cleanCode)
+      .maybeSingle();
+
+    if (reread?.buyer_user_id === params.userId) {
+      return {
+        ok: true,
+        alreadyClaimedByYou: true,
+        orderCode: reread.order_code,
+      };
+    }
+
+    return {
+      ok: false,
+      code: "ALREADY_CLAIMED",
+      message: "This receipt is already linked to another account.",
+    };
+  }
+
+  const store = readLocalStore();
+  const idx = store.orders.findIndex(
+    (o) => o.order_code.toUpperCase() === cleanCode
+  );
+  if (idx < 0) {
+    return {
+      ok: false,
+      code: "NOT_FOUND",
+      message: `Receipt ${cleanCode} was not found.`,
+    };
+  }
+  const order = store.orders[idx];
+  if (order.status !== "PAID") {
+    return {
+      ok: false,
+      code: "NOT_PAID",
+      message: "Only verified paid receipts can be claimed.",
+    };
+  }
+  if (order.buyer_user_id === params.userId) {
+    return {
+      ok: true,
+      alreadyClaimedByYou: true,
+      orderCode: order.order_code,
+    };
+  }
+  if (order.buyer_user_id && order.buyer_user_id !== params.userId) {
+    return {
+      ok: false,
+      code: "ALREADY_CLAIMED",
+      message: "This receipt is already linked to another account.",
+    };
+  }
+
+  store.orders[idx] = { ...order, buyer_user_id: params.userId };
+  writeLocalStore(store);
+  return {
+    ok: true,
+    alreadyClaimedByYou: false,
+    orderCode: order.order_code,
   };
 }

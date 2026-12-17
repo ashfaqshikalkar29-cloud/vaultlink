@@ -1,0 +1,120 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getAuthenticatedUser } from "@/lib/auth";
+import {
+  AvighnaLinkUpstreamError,
+  pollTelegramBindSession,
+} from "@/lib/avighnalink";
+import {
+  getTelegramBindSessionForUser,
+  markTelegramBindSessionStatus,
+} from "@/lib/db";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function maskChatId(chatId: string): string {
+  const clean = chatId.trim();
+  if (clean.length <= 4) return clean;
+  return `${clean.slice(0, 2)}••••${clean.slice(-2)}`;
+}
+
+export async function GET(
+  _req: NextRequest,
+  context: { params: Promise<{ sessionId: string }> }
+) {
+  try {
+    const user = await getAuthenticatedUser();
+    if (!user) {
+      return NextResponse.json(
+        { error: "Unauthorized", message: "Authentication required" },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const { sessionId } = await context.params;
+    const cleanId = sessionId.trim();
+    if (!cleanId) {
+      return NextResponse.json(
+        { error: "ValidationError", message: "Missing session ID" },
+        { status: 400, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const ownership = await getTelegramBindSessionForUser(cleanId, user.id);
+    if (ownership.forbidden) {
+      return NextResponse.json(
+        {
+          error: "Forbidden",
+          message: "You do not have permission to poll this bind session.",
+        },
+        { status: 403, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    if (!ownership.found || !ownership.session) {
+      return NextResponse.json(
+        { error: "NotFound", message: "Telegram bind session not found." },
+        { status: 404, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (
+      ownership.session.status === "CONNECTED" &&
+      ownership.session.telegram_chat_id
+    ) {
+      return NextResponse.json(
+        {
+          session_id: ownership.session.session_id,
+          status: "CONNECTED",
+          telegram_chat_id_hint: maskChatId(ownership.session.telegram_chat_id),
+        },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const upstream = await pollTelegramBindSession(ownership.session.session_id);
+
+    if (upstream.status === "CONNECTED" && upstream.telegram_chat_id) {
+      await markTelegramBindSessionStatus({
+        sessionId: ownership.session.session_id,
+        sellerUserId: user.id,
+        status: "CONNECTED",
+        telegramChatId: upstream.telegram_chat_id,
+      });
+
+      return NextResponse.json(
+        {
+          session_id: ownership.session.session_id,
+          status: "CONNECTED",
+          telegram_chat_id_hint: maskChatId(upstream.telegram_chat_id),
+        },
+        { status: 200, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (upstream.status === "EXPIRED" || upstream.status === "FAILED") {
+      await markTelegramBindSessionStatus({
+        sessionId: ownership.session.session_id,
+        sellerUserId: user.id,
+        status: upstream.status,
+      });
+    }
+
+    return NextResponse.json(
+      {
+        session_id: ownership.session.session_id,
+        status: upstream.status,
+      },
+      { status: 200, headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    const status = err instanceof AvighnaLinkUpstreamError ? 502 : 500;
+    const message =
+      err instanceof Error
+        ? err.message
+        : "Failed to poll Telegram connection status.";
+    return NextResponse.json(
+      { error: "TelegramPollFailed", message },
+      { status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+}

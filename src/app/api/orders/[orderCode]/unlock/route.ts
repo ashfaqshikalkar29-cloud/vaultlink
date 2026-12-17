@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAuthenticatedUser } from "@/lib/auth";
 import { getOrderReceiptBundle } from "@/lib/db";
 import type { UnlockedPayload } from "@/types/vaultlink";
 
@@ -6,7 +7,10 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 async function handleUnlock(orderCode: string) {
-  const bundle = await getOrderReceiptBundle(orderCode);
+  const [bundle, user] = await Promise.all([
+    getOrderReceiptBundle(orderCode),
+    getAuthenticatedUser().catch(() => null),
+  ]);
 
   if (!bundle) {
     return NextResponse.json(
@@ -26,6 +30,8 @@ async function handleUnlock(orderCode: string) {
     );
   }
 
+  const buyerUserId = bundle.order.buyer_user_id ?? null;
+
   const payload: UnlockedPayload = {
     order_code: bundle.order.order_code,
     status: "PAID",
@@ -37,6 +43,8 @@ async function handleUnlock(orderCode: string) {
     total_paid_paise: bundle.order.total_paid_paise,
     paid_at: bundle.order.paid_at,
     receipt_path: `/r/${bundle.order.order_code}`,
+    is_claimed: Boolean(buyerUserId),
+    claimed_by_current_user: Boolean(user && buyerUserId === user.id),
     feedback_rating: bundle.order.feedback_rating ?? null,
     feedback_reason: bundle.order.feedback_reason ?? null,
     feedback_submitted_at: bundle.order.feedback_submitted_at ?? null,

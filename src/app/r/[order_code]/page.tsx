@@ -9,10 +9,12 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
+import { getAuthenticatedUser } from "@/lib/auth";
 import { getOrderReceiptBundle } from "@/lib/db";
 import { formatInrFromPaise } from "@/lib/pricing";
 import { Navbar } from "@/components/ui/Navbar";
 import { ReceiptCopyActions } from "@/components/receipt/ReceiptCopyActions";
+import { SaveReceiptButton } from "@/components/receipt/SaveReceiptButton";
 import { DeliveryFeedbackCard } from "@/components/feedback/DeliveryFeedbackCard";
 import { PlgFooter } from "@/components/ui/PlgFooter";
 
@@ -43,9 +45,16 @@ function formatReceiptTimestamp(isoString: string | null): string {
 
 export default async function ReceiptPage(context: {
   params: Promise<{ order_code: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const { order_code } = await context.params;
+  const [{ order_code }, params, user] = await Promise.all([
+    context.params,
+    context.searchParams,
+    getAuthenticatedUser().catch(() => null),
+  ]);
   const bundle = await getOrderReceiptBundle(order_code);
+  const rawClaim = Array.isArray(params.claim) ? params.claim[0] : params.claim;
+  const autoClaim = rawClaim === "1";
 
   if (!bundle) {
     return (
@@ -89,7 +98,7 @@ export default async function ReceiptPage(context: {
   if (!isPaid || !target_url) {
     return (
       <div className="min-h-screen bg-[#09090B] text-[#FAFAFA]">
-        <Navbar showCreateCta={false} />
+        <Navbar showCreateCta={true} />
         <main className="mx-auto max-w-[460px] px-4 py-14">
           <div className="vault-card rounded-2xl p-6 sm:p-8">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-4">
@@ -134,7 +143,7 @@ export default async function ReceiptPage(context: {
 
   return (
     <div className="min-h-screen bg-[#09090B] text-[#FAFAFA]">
-      <Navbar showCreateCta={false} />
+      <Navbar showCreateCta={true} />
 
       <main className="relative px-4 py-8 sm:py-14">
         <div className="mx-auto max-w-[460px]">
@@ -248,6 +257,16 @@ export default async function ReceiptPage(context: {
                 <ReceiptCopyActions
                   targetUrl={target_url}
                   orderCode={order.order_code}
+                />
+
+                <SaveReceiptButton
+                  orderCode={order.order_code}
+                  initialIsClaimed={Boolean(order.buyer_user_id)}
+                  initialClaimedByCurrentUser={Boolean(
+                    user && order.buyer_user_id === user.id
+                  )}
+                  isLoggedIn={Boolean(user)}
+                  autoClaim={autoClaim}
                 />
 
                 <DeliveryFeedbackCard

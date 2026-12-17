@@ -1,17 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServerClient } from "@supabase/ssr";
 import type { EmailOtpType } from "@supabase/supabase-js";
+import { sanitizeNextPath } from "@/lib/redirect";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-function resolveSafeNext(rawNext: string | null): string {
-  if (!rawNext) return "/create";
-  if (rawNext.startsWith("/") && !rawNext.startsWith("//")) {
-    return rawNext;
-  }
-  return "/create";
-}
 
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
@@ -20,7 +13,7 @@ export async function GET(request: NextRequest) {
   const type = url.searchParams.get("type") as EmailOtpType | null;
   const authError =
     url.searchParams.get("error_description") || url.searchParams.get("error");
-  const nextPath = resolveSafeNext(url.searchParams.get("next"));
+  const nextPath = sanitizeNextPath(url.searchParams.get("next"), "/dashboard");
 
   const forwardedHost = request.headers.get("x-forwarded-host");
   const forwardedProto = request.headers.get("x-forwarded-proto") || "https";
@@ -31,6 +24,9 @@ export async function GET(request: NextRequest) {
   if (authError) {
     const loginUrl = new URL("/login", redirectOrigin);
     loginUrl.searchParams.set("error", authError);
+    if (nextPath !== "/dashboard") {
+      loginUrl.searchParams.set("next", nextPath);
+    }
     return NextResponse.redirect(loginUrl);
   }
 
@@ -91,7 +87,10 @@ export async function GET(request: NextRequest) {
   const fallbackLogin = new URL("/login", redirectOrigin);
   fallbackLogin.searchParams.set(
     "error",
-    "Verification link expired or already used. Please request a fresh code."
+    "Verification link expired or already used. Please sign in again."
   );
+  if (nextPath !== "/dashboard") {
+    fallbackLogin.searchParams.set("next", nextPath);
+  }
   return NextResponse.redirect(fallbackLogin);
 }

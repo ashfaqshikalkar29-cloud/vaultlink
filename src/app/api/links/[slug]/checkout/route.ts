@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getAuthenticatedUser } from "@/lib/auth";
 import {
   createVaultOrder,
   getVaultLinkWithSellerForCheckout,
@@ -27,7 +28,7 @@ export async function POST(
 
     if (!bundle) {
       return NextResponse.json(
-        { error: "NotFound", message: "Vault link not found or inactive" },
+        { error: "NotFound", message: "Vault link not found" },
         { status: 404, headers: { "Cache-Control": "no-store" } }
       );
     }
@@ -41,6 +42,16 @@ export async function POST(
           message:
             link.freeze_reason ||
             "This vault link has been frozen due to buyer safety reports.",
+        },
+        { status: 403, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (!link.is_active) {
+      return NextResponse.json(
+        {
+          error: "VaultPaused",
+          message: "This vault is temporarily paused by the seller.",
         },
         { status: 403, headers: { "Cache-Control": "no-store" } }
       );
@@ -62,8 +73,12 @@ export async function POST(
     const resolvedPayeeName =
       seller?.display_name || link.title.trim().slice(0, 32) || "VaultLink";
 
+    // Auto-attach authenticated buyer account if signed in; fail-safe to null for guests
+    const buyerUser = await getAuthenticatedUser().catch(() => null);
+
     const order = await createVaultOrder({
       link_id: link.id,
+      buyer_user_id: buyerUser?.id ?? null,
       amount_paise: fees.basePricePaise,
       buyer_fee_paise: fees.buyerFeePaise,
       total_paid_paise: fees.totalBuyerPaysPaise,
@@ -101,6 +116,7 @@ export async function POST(
           orderCode: order.order_code,
           slug: link.slug,
           title: link.title,
+          itemTitle: link.title,
           totalPayablePaise: fees.totalBuyerPaysPaise,
           sellerAvighnaLinkId: link.seller_avighnalink_id,
           payeeName: resolvedPayeeName,

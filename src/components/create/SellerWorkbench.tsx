@@ -5,7 +5,10 @@ import Link from "next/link";
 import {
   AlertCircle,
   ArrowUpRight,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ExternalLink,
   Globe,
   Link2,
   Loader2,
@@ -62,6 +65,17 @@ export function SellerWorkbench({
   const [telegramChatId, setTelegramChatId] = useState(
     initialSeller?.telegram_chat_id || ""
   );
+  const [tgBindState, setTgBindState] = useState<
+    "idle" | "starting" | "waiting" | "connected" | "error"
+  >(initialSeller?.telegram_chat_id ? "connected" : "idle");
+  const [tgBindSessionId, setTgBindSessionId] = useState<string | null>(null);
+  const [tgConnectUrl, setTgConnectUrl] = useState<string | null>(null);
+  const [tgChatHint, setTgChatHint] = useState<string | null>(
+    initialSeller?.telegram_chat_id ? "Linked" : null
+  );
+  const [tgConnectError, setTgConnectError] = useState<string | null>(null);
+  const [manualTgOpen, setManualTgOpen] = useState(false);
+
   const [avighnalinkAppId, setAvighnalinkAppId] = useState(
     initialSeller?.avighnalink_app_id || ""
   );
@@ -95,6 +109,114 @@ export function SellerWorkbench({
       );
     }
   }, []);
+
+  // Poll 1-Click Telegram bind session (2000ms interval, max ~3 minutes)
+  useEffect(() => {
+    if (tgBindState !== "waiting" || !tgBindSessionId) return;
+    let active = true;
+    const startedAt = Date.now();
+
+    const interval = window.setInterval(async () => {
+      if (!active) return;
+      if (Date.now() - startedAt > 180_000) {
+        setTgBindState("error");
+        setTgConnectError(
+          "Telegram connection timed out after 3 minutes. Click Connect Telegram to try again."
+        );
+        return;
+      }
+
+      try {
+        const res = await fetch(
+          `/api/sellers/telegram/connect/${encodeURIComponent(tgBindSessionId)}`,
+          { cache: "no-store" }
+        );
+        if (!active) return;
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setTgBindState("error");
+          setTgConnectError(
+            data.message || "Failed to check Telegram connection status."
+          );
+          return;
+        }
+
+        if (data.status === "CONNECTED") {
+          setTgBindState("connected");
+          setTgChatHint(data.telegram_chat_id_hint || "Connected");
+          setTgConnectError(null);
+          setSellerError(null);
+          setSeller((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  telegram_chat_id:
+                    data.telegram_chat_id_hint ||
+                    prev.telegram_chat_id ||
+                    "CONNECTED",
+                }
+              : prev
+          );
+          return;
+        }
+
+        if (data.status === "EXPIRED" || data.status === "FAILED") {
+          setTgBindState("error");
+          setTgConnectError(
+            "Telegram connect link expired. Click Connect Telegram to generate a fresh link."
+          );
+        }
+      } catch {
+        // Silent retry on transient poll failure
+      }
+    }, 2000);
+
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [tgBindSessionId, tgBindState]);
+
+  async function handleStartTelegramConnect() {
+    setTgConnectError(null);
+    setSellerError(null);
+    setTgBindState("starting");
+    setTgConnectUrl(null);
+    setTgBindSessionId(null);
+
+    try {
+      const res = await fetch("/api/sellers/telegram/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok || !data.session_id || !data.connect_url) {
+        setTgBindState("error");
+        setTgConnectError(
+          data.message ||
+            "1-Click Telegram connection is temporarily unavailable. Enter your Chat ID manually below."
+        );
+        setManualTgOpen(true);
+        return;
+      }
+
+      setTgBindSessionId(data.session_id);
+      setTgConnectUrl(data.connect_url);
+      setTgBindState("waiting");
+
+      // Open in new tab; fallback clickable link remains visible in UI if popup blocker intervenes
+      if (typeof window !== "undefined") {
+        window.open(data.connect_url, "_blank", "noopener,noreferrer");
+      }
+    } catch {
+      setTgBindState("error");
+      setTgConnectError(
+        "Network error reaching Telegram connect service. Enter your Chat ID manually below."
+      );
+      setManualTgOpen(true);
+    }
+  }
 
   const urlValidation = useMemo(() => {
     if (!targetUrl.trim())
@@ -142,16 +264,21 @@ export function SellerWorkbench({
     }
 
     const cleanChatId = telegramChatId.trim();
-    if (defaultApprovalMode === "MANUAL" && !cleanChatId) {
+    const hasConnectedTelegram =
+      tgBindState === "connected" ||
+      Boolean(cleanChatId) ||
+      Boolean(seller?.telegram_chat_id);
+
+    if (defaultApprovalMode === "MANUAL" && !hasConnectedTelegram) {
       setSellerError(
-        "Telegram Chat ID is required for Manual 1-Tap approval mode."
+        "Connect Telegram (1-Click) or enter a numeric Chat ID for Manual 1-Tap approval mode."
       );
       return;
     }
 
     if (cleanChatId && !TELEGRAM_CHAT_ID_REGEX.test(cleanChatId)) {
       setSellerError(
-        "Telegram Chat ID must be numeric (e.g. 584920192). Send /start to @avighnalink_alerts_bot to copy yours."
+        "Telegram Chat ID must be numeric (e.g. 584920192)."
       );
       return;
     }
@@ -166,6 +293,7 @@ export function SellerWorkbench({
           upi_vpa: cleanVpa,
           default_approval_mode: defaultApprovalMode,
           telegram_chat_id: cleanChatId || null,
+          telegram_bind_session_id: tgBindSessionId || null,
           avighnalink_app_id: avighnalinkAppId.trim() || null,
         }),
       });
@@ -394,37 +522,127 @@ export function SellerWorkbench({
                 </div>
               </div>
 
-              {/* Telegram Chat ID */}
-              <div>
-                <label
-                  htmlFor="seller-telegram-chat-id"
-                  className="mb-2 flex items-center justify-between text-xs font-medium text-[#A1A1AA]"
+              {/* 1-Click Many-to-One Telegram Connect */}
+              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#18181B] p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-medium text-[#FAFAFA]">
+                      Telegram 1-Tap Alerts{" "}
+                      {defaultApprovalMode === "MANUAL"
+                        ? "(Required)"
+                        : "(Optional)"}
+                    </span>
+                    <p className="mt-0.5 text-[11px] text-[#71717A]">
+                      Receive instant UTR approval cards in Telegram — works
+                      across multiple vaults and accounts.
+                    </p>
+                  </div>
+
+                  {tgBindState === "connected" && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-[#10B981]">
+                      <Check className="h-3 w-3" strokeWidth={1.5} />
+                      Telegram Connected
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleStartTelegramConnect}
+                    disabled={tgBindState === "starting"}
+                    className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 text-xs font-semibold text-[#10B981] transition-all duration-150 hover:bg-emerald-500/15 active:scale-[0.98] disabled:opacity-60"
+                  >
+                    {tgBindState === "starting" || tgBindState === "waiting" ? (
+                      <>
+                        <Loader2
+                          className="h-3.5 w-3.5 animate-spin"
+                          strokeWidth={1.5}
+                        />
+                        <span>
+                          {tgBindState === "starting"
+                            ? "Generating Bot Link..."
+                            : "Waiting for Telegram Tap..."}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        <span>
+                          {tgBindState === "connected"
+                            ? "Reconnect Telegram (1-Click)"
+                            : "Connect Telegram (1-Click)"}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {tgBindState === "connected" && tgChatHint && (
+                    <span className="font-mono-tabular text-[11px] text-[#A1A1AA]">
+                      ID {tgChatHint}
+                    </span>
+                  )}
+                </div>
+
+                {tgBindState === "waiting" && tgConnectUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#09090B] px-3 py-2.5 text-xs">
+                    <span className="text-[#A1A1AA]">
+                      Tap <strong className="text-[#FAFAFA]">Start</strong> in
+                      Telegram if the tab didn&apos;t open automatically:
+                    </span>
+                    <a
+                      href={tgConnectUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-[#10B981] hover:underline"
+                    >
+                      <span>Open Telegram Bot</span>
+                      <ExternalLink className="h-3 w-3" strokeWidth={1.5} />
+                    </a>
+                  </div>
+                )}
+
+                {tgConnectError && (
+                  <p className="text-xs leading-relaxed text-amber-300">
+                    {tgConnectError}
+                  </p>
+                )}
+
+                <details
+                  open={manualTgOpen}
+                  onToggle={(e) =>
+                    setManualTgOpen((e.currentTarget as HTMLDetailsElement).open)
+                  }
+                  className="border-t border-white/[0.08] pt-2.5"
                 >
-                  <span>
-                    Telegram Chat ID{" "}
-                    {defaultApprovalMode === "MANUAL" ? "(Required)" : "(Optional)"}
-                  </span>
-                  <span className="font-mono-tabular text-[11px] text-[#71717A]">
-                    Numeric ID
-                  </span>
-                </label>
-                <input
-                  id="seller-telegram-chat-id"
-                  type="text"
-                  inputMode="numeric"
-                  value={telegramChatId}
-                  onChange={(e) => setTelegramChatId(e.target.value)}
-                  placeholder="584920192"
-                  className="h-11 w-full rounded-xl border border-white/[0.08] bg-[#18181B] px-3.5 font-mono-tabular text-sm text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
-                />
-                <p className="mt-1.5 text-[11px] leading-relaxed text-[#71717A]">
-                  Message{" "}
-                  <span className="font-mono-tabular text-[#A1A1AA]">
-                    @avighnalink_alerts_bot
-                  </span>{" "}
-                  on Telegram and tap Start — the bot replies with your numeric
-                  Chat ID.
-                </p>
+                  <summary className="flex cursor-pointer list-none items-center justify-between text-[11px] font-medium text-[#71717A] transition-colors hover:text-[#A1A1AA]">
+                    <span>Enter Chat ID manually (advanced / group ID)</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${
+                        manualTgOpen ? "rotate-180" : ""
+                      }`}
+                      strokeWidth={1.5}
+                    />
+                  </summary>
+                  <div className="mt-2.5 space-y-1.5">
+                    <input
+                      id="seller-telegram-chat-id"
+                      type="text"
+                      inputMode="numeric"
+                      value={telegramChatId}
+                      onChange={(e) => setTelegramChatId(e.target.value)}
+                      placeholder="Numeric Chat ID (e.g. 584920192 or -100...)"
+                      className="h-10 w-full rounded-xl border border-white/[0.08] bg-[#09090B] px-3.5 font-mono-tabular text-xs text-[#FAFAFA] placeholder-[#71717A] outline-none transition-colors focus:border-white/[0.16]"
+                    />
+                    <p className="text-[11px] text-[#71717A]">
+                      Optional fallback for group channels or manual setup via{" "}
+                      <span className="font-mono-tabular text-[#A1A1AA]">
+                        @avighnalink_alerts_bot
+                      </span>
+                      .
+                    </p>
+                  </div>
+                </details>
               </div>
 
               {/* Optional AvighnaLink App ID */}
@@ -503,6 +721,10 @@ export function SellerWorkbench({
                     setUpiVpa(seller.upi_vpa);
                     setDefaultApprovalMode(seller.default_approval_mode);
                     setTelegramChatId(seller.telegram_chat_id || "");
+                    setTgBindState(seller.telegram_chat_id ? "connected" : "idle");
+                    setTgBindSessionId(null);
+                    setTgConnectUrl(null);
+                    setTgConnectError(null);
                     setAvighnalinkAppId(seller.avighnalink_app_id || "");
                     setSellerError(null);
                     setEditingPayout(false);
@@ -656,7 +878,9 @@ export function SellerWorkbench({
               <span className="text-[#71717A]">·</span>
               <span className="text-[#71717A]">
                 {seller.default_approval_mode === "MANUAL"
-                  ? `Telegram ${seller.telegram_chat_id || "Unset"}`
+                  ? seller.telegram_chat_id
+                    ? "Telegram Connected"
+                    : "Telegram Unset"
                   : "Bank Relay"}
               </span>
             </div>

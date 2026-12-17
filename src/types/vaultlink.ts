@@ -13,6 +13,12 @@ export type FeedbackReason =
   | "ACCESS_DENIED"
   | "OTHER";
 
+export type TelegramBindSessionStatus =
+  | "PENDING"
+  | "CONNECTED"
+  | "EXPIRED"
+  | "FAILED";
+
 export interface VaultSellerRecord {
   id: string;
   user_id: string;
@@ -22,6 +28,15 @@ export interface VaultSellerRecord {
   telegram_chat_id: string | null;
   default_approval_mode: ApprovalMode;
   avighnalink_app_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TelegramBindSessionRecord {
+  session_id: string;
+  seller_user_id: string;
+  status: TelegramBindSessionStatus;
+  telegram_chat_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -56,7 +71,7 @@ export interface VaultLinkRecord {
 }
 
 /**
- * Safe public projection for `/[slug]` prior to payment.
+ * Safe public projection for `/[slug]` and seller dashboard lists.
  * Strictly omits `target_url` and `telegram_chat_id`.
  */
 export interface PublicVaultLink {
@@ -82,10 +97,30 @@ export interface PublicVaultLink {
   created_at: string;
 }
 
+export interface DashboardVaultItem extends PublicVaultLink {
+  paid_unlocks_count: number;
+  earned_paise: number;
+}
+
+export interface DashboardReceiptItem {
+  order_code: string;
+  link_slug: string;
+  link_title: string;
+  destination_domain: string;
+  amount_paise: number;
+  buyer_fee_paise: number;
+  total_paid_paise: number;
+  utr: string | null;
+  paid_at: string | null;
+  created_at: string;
+  target_url: string;
+}
+
 export interface VaultOrderRecord {
   id: string;
   order_code: string;
   link_id: string;
+  buyer_user_id?: string | null;
   amount_paise: number;
   buyer_fee_paise: number;
   total_paid_paise: number;
@@ -152,6 +187,8 @@ export interface UnlockedPayload {
   total_paid_paise: number;
   paid_at: string | null;
   receipt_path: string;
+  is_claimed?: boolean;
+  claimed_by_current_user?: boolean;
   feedback_rating: FeedbackRating | null;
   feedback_reason: FeedbackReason | null;
   feedback_submitted_at: string | null;

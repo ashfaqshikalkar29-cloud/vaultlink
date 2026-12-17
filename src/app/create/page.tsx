@@ -3,7 +3,6 @@ import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { Navbar } from "@/components/ui/Navbar";
 import { SellerWorkbench } from "@/components/create/SellerWorkbench";
-import { SellerSignOutButton } from "@/components/create/SellerSignOutButton";
 import { getAuthenticatedSellerContext } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
@@ -25,16 +24,13 @@ export default async function CreatePage() {
       <Navbar
         showCreateCta={false}
         rightSlot={
-          <div className="flex items-center gap-2">
-            <Link
-              href="/"
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#18181B] px-3 text-xs font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span>Overview</span>
-            </Link>
-            <SellerSignOutButton />
-          </div>
+          <Link
+            href="/"
+            className="hidden h-9 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#18181B] px-3 text-xs font-medium text-[#A1A1AA] transition-all duration-150 hover:border-white/[0.16] hover:text-[#FAFAFA] active:scale-[0.98] sm:inline-flex"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <span>Overview</span>
+          </Link>
         }
       />
 

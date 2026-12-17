@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { ArrowLeft, Lock, ShieldAlert } from "lucide-react";
 import { getPublicVaultLinkBySlug } from "@/lib/db";
+import { formatRupeesCompact, getConfiguredAppOrigin } from "@/lib/pricing";
 import { Navbar } from "@/components/ui/Navbar";
 import { VaultPaywallClient } from "@/components/paywall/VaultPaywallClient";
 
@@ -14,12 +15,36 @@ export async function generateMetadata(context: {
   const link = await getPublicVaultLinkBySlug(slug);
   if (!link) {
     return {
-      title: "Vault Unavailable — VaultLink",
+      title: "Vault not found · VaultLink",
+      description: "This VaultLink does not exist or is currently unavailable.",
     };
   }
+
+  const priceFormatted = formatRupeesCompact(link.price_paise).replace(
+    /^₹/,
+    ""
+  );
+  const ogTitle = `${link.title} · ₹${priceFormatted} · Instant UPI Unlock`;
+  const safeDescription = link.description
+    ? `${link.description} — Instant UPI checkout for ${link.destination_domain}.`
+    : `Pay ₹${priceFormatted} via UPI for instant access on ${link.destination_domain}.`;
+  const appOrigin =
+    getConfiguredAppOrigin() || "https://vaultlink-pay.vercel.app";
+
   return {
-    title: `${link.title} — VaultLink`,
-    description: `Unlock verified access to ${link.destination_domain} via instant UPI.`,
+    title: ogTitle,
+    description: safeDescription,
+    openGraph: {
+      title: ogTitle,
+      description: safeDescription,
+      type: "website",
+      url: `${appOrigin}/${link.slug}`,
+    },
+    twitter: {
+      card: "summary",
+      title: ogTitle,
+      description: safeDescription,
+    },
   };
 }
 
@@ -42,7 +67,7 @@ export default async function VaultSlugPage(context: {
               Vault Not Found
             </h1>
             <p className="mt-2 text-sm text-[#A1A1AA]">
-              This VaultLink short URL does not exist or has been deactivated.
+              This VaultLink short URL does not exist or could not be found.
             </p>
             <Link
               href="/"
@@ -60,9 +85,9 @@ export default async function VaultSlugPage(context: {
   return (
     <div className="min-h-screen bg-[#09090B] text-[#FAFAFA]">
       <Navbar
-        showCreateCta={false}
+        showCreateCta={true}
         rightSlot={
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111113] px-3 py-1 font-mono-tabular text-[11px] text-[#A1A1AA]">
+          <span className="hidden items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#111113] px-3 py-1 font-mono-tabular text-[11px] text-[#A1A1AA] md:inline-flex">
             <Lock className="h-3 w-3 text-[#10B981]" strokeWidth={1.5} />
             Escrow Verified
           </span>

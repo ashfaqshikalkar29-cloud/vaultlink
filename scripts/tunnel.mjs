@@ -27,7 +27,7 @@ function printBanner(tunnelUrl) {
   console.log(`  ${webhookUrl}`);
   console.log("");
   console.log(
-    "  Paste directly into https://avighnalink.netlify.app/dashboard -> Webhook URL"
+    "  Paste directly into https://avighnalink.vercel.app/dashboard -> Webhook URL"
   );
   console.log(`  Health check: ${healthUrl}`);
   console.log(`${line}\n`);

@@ -114,7 +114,7 @@ async function runEnvSync() {
   ).trim();
   const cloudDefaultUrl =
     (deployEnv.AVIGHNALINK_PROD_URL || "").trim() ||
-    "https://avighnalink.netlify.app";
+    "https://avighnalink.vercel.app";
   const localDefaultUrl =
     (deployEnv.AVIGHNALINK_LOCAL_URL || "").trim() || "http://localhost:2500";
 
@@ -290,7 +290,7 @@ async function runDeployEnv() {
     (deployEnv.PROD_APP_URL || "").trim() || "https://vaultlink.in";
   const avighnaProdUrl =
     (deployEnv.AVIGHNALINK_PROD_URL || "").trim() ||
-    "https://avighnalink.netlify.app";
+    "https://avighnalink.vercel.app";
   const deployFallbackFlag = (deployEnv.AVIGHNALINK_DEV_FALLBACK || "")
     .trim()
     .toLowerCase();

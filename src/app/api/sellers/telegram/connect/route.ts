@@ -42,16 +42,13 @@ export async function POST() {
       { status: 201, headers: { "Cache-Control": "no-store" } }
     );
   } catch (err) {
+    console.error("[POST /api/sellers/telegram/connect] Error:", err);
     const status =
       err instanceof AvighnaLinkUpstreamError ? 502 : 500;
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Failed to initiate 1-click Telegram connection.";
     return NextResponse.json(
       {
         error: "TelegramConnectFailed",
-        message,
+        message: "Failed to initiate 1-click Telegram connection.",
       },
       { status, headers: { "Cache-Control": "no-store" } }
     );

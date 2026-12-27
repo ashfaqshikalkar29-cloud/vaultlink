@@ -36,9 +36,14 @@ yarn-error.log*
 .env
 .env*
 .env.local
+.env.*.local
 .env.deploy.local
 !.env.example
 !.env.deploy.local.example
+
+# keystores
+*.keystore
+*.jks
 
 # typescript
 *.tsbuildinfo

@@ -41,7 +41,7 @@ export async function GET() {
     return NextResponse.json(
       {
         error: "ServerError",
-        message: err instanceof Error ? err.message : "Failed to load dashboard",
+        message: "Failed to load dashboard",
       },
       { status: 500, headers: { "Cache-Control": "no-store" } }
     );

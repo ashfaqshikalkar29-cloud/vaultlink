@@ -64,12 +64,9 @@ export async function GET() {
       throw err;
     }
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Failed to fetch AvighnaLink gas wallet.";
+    console.error("[GET /api/sellers/wallet] Error:", err);
     return NextResponse.json(
-      { error: "WalletUnavailable", message },
+      { error: "WalletUnavailable", message: "Failed to fetch AvighnaLink gas wallet." },
       { status: 502, headers: { "Cache-Control": "no-store" } }
     );
   }

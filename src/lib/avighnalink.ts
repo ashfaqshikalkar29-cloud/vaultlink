@@ -39,8 +39,11 @@ export function getAvighnaLinkBaseUrl(): string {
 }
 
 export function isDevFallbackAllowed(): boolean {
+  if (process.env.NODE_ENV === "production") {
+    return false;
+  }
   const flag = process.env.AVIGHNALINK_DEV_FALLBACK?.trim().toLowerCase();
-  return flag !== "false";
+  return flag === "true";
 }
 
 export function verifyAvighnaLinkWebhookSignature(
@@ -49,10 +52,10 @@ export function verifyAvighnaLinkWebhookSignature(
 ): { valid: boolean; reason?: string } {
   const secret = process.env.AVIGHNALINK_WEBHOOK_SECRET?.trim() || "";
   if (!secret) {
-    if (isDevFallbackAllowed()) {
+    if (process.env.NODE_ENV !== "production" && isDevFallbackAllowed()) {
       return { valid: true };
     }
-    return { valid: false, reason: "AVIGHNALINK_WEBHOOK_SECRET is not configured" };
+    return { valid: false, reason: "Webhook secret is not configured" };
   }
 
   const provided = (signatureHeader || "")

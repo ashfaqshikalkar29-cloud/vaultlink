@@ -158,7 +158,7 @@ export async function PATCH(
     return NextResponse.json(
       {
         error: "ServerError",
-        message: err instanceof Error ? err.message : "Failed to update vault link",
+        message: "Failed to update vault link",
       },
       { status: 500 }
     );

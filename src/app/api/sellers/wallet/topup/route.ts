@@ -77,16 +77,13 @@ export async function POST(req: NextRequest) {
       throw err;
     }
   } catch (err) {
+    console.error("[POST /api/sellers/wallet/topup] Error:", err);
     const status =
       err instanceof AvighnaLinkUpstreamError && err.status >= 400 && err.status < 500
         ? err.status
         : 502;
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Failed to initiate gas refill checkout.";
     return NextResponse.json(
-      { error: "TopupFailed", message },
+      { error: "TopupFailed", message: "Failed to initiate gas refill checkout." },
       { status, headers: { "Cache-Control": "no-store" } }
     );
   }

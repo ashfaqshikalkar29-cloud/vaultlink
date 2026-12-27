@@ -211,8 +211,7 @@ export async function POST(
     return NextResponse.json(
       {
         error: "CheckoutError",
-        message:
-          err instanceof Error ? err.message : "Failed to initiate UPI checkout",
+        message: "Failed to initiate UPI checkout",
       },
       { status: 500, headers: { "Cache-Control": "no-store" } }
     );

@@ -127,13 +127,10 @@ export async function GET(
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );
   } catch (err) {
+    console.error("[GET /api/sellers/telegram/connect/[sessionId]] Error:", err);
     const status = err instanceof AvighnaLinkUpstreamError ? 502 : 500;
-    const message =
-      err instanceof Error
-        ? err.message
-        : "Failed to poll Telegram connection status.";
     return NextResponse.json(
-      { error: "TelegramPollFailed", message },
+      { error: "TelegramPollFailed", message: "Failed to poll Telegram connection status." },
       { status, headers: { "Cache-Control": "no-store" } }
     );
   }

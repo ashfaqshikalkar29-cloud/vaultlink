@@ -9,6 +9,16 @@ export async function POST(
   _req: NextRequest,
   context: { params: Promise<{ orderCode: string }> }
 ) {
+  if (process.env.NODE_ENV === "production" || !isDevFallbackAllowed()) {
+    return NextResponse.json(
+      {
+        error: "Forbidden",
+        message: "Dev Fallback Simulator is disabled",
+      },
+      { status: 403 }
+    );
+  }
+
   const { orderCode } = await context.params;
   const order = await getVaultOrderByCode(orderCode);
 
@@ -16,19 +26,6 @@ export async function POST(
     return NextResponse.json(
       { error: "NotFound", message: "Order not found" },
       { status: 404 }
-    );
-  }
-
-  const isSimSession = Boolean(
-    order.avighnalink_session_id?.startsWith("avl_sim_")
-  );
-  if (!isDevFallbackAllowed() && !isSimSession) {
-    return NextResponse.json(
-      {
-        error: "Forbidden",
-        message: "Dev Fallback Simulator is disabled in production mode",
-      },
-      { status: 403 }
     );
   }
 

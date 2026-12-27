@@ -162,7 +162,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         error: "ServerError",
-        message: err instanceof Error ? err.message : "Failed to create vault link",
+        message: "Failed to create vault link",
       },
       { status: 500 }
     );

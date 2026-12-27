@@ -41,7 +41,7 @@ export async function GET() {
     return NextResponse.json(
       {
         error: "ServerError",
-        message: err instanceof Error ? err.message : "Failed to load seller profile",
+        message: "Failed to load seller profile",
       },
       { status: 500, headers: { "Cache-Control": "no-store" } }
     );
@@ -212,7 +212,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json(
       {
         error: "ServerError",
-        message: err instanceof Error ? err.message : "Failed to save seller profile",
+        message: "Failed to save seller profile",
       },
       { status: 500 }
     );

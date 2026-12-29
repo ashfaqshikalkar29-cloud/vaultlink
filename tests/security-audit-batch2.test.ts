@@ -38,7 +38,7 @@ async function run() {
     restoreEnv();
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-    process.env.NODE_ENV = "test";
+    (process.env as Record<string, string | undefined>).NODE_ENV = "test";
     await fn();
     passed++;
     console.log(`PASS: ${name}`);
@@ -50,7 +50,7 @@ async function run() {
     // 1. Webhook HMAC fail-closed tests
     await test("verifyAvighnaLinkWebhookSignature fails closed when secret missing even with DEV_FALLBACK=true", () => {
       delete process.env.AVIGHNALINK_WEBHOOK_SECRET;
-      process.env.NODE_ENV = "development";
+      (process.env as Record<string, string | undefined>).NODE_ENV = "development";
       process.env.AVIGHNALINK_DEV_FALLBACK = "true";
 
       const result = verifyAvighnaLinkWebhookSignature('{"event":"payment.captured"}', "anything");
@@ -133,7 +133,7 @@ async function run() {
 
     // 3. Simulate blocked in production
     await test("POST /api/orders/[orderCode]/simulate returns 403 in production", async () => {
-      process.env.NODE_ENV = "production";
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
       process.env.AVIGHNALINK_DEV_FALLBACK = "true";
 
       const req = new NextRequest("http://localhost:3001/api/orders/VL-TEST/simulate", {
@@ -145,7 +145,7 @@ async function run() {
 
     // 4. Production fails closed without Supabase env vars
     await test("createSupabaseAdmin throws in production when Supabase credentials are missing", () => {
-      process.env.NODE_ENV = "production";
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
       delete process.env.NEXT_PUBLIC_SUPABASE_URL;
       delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 

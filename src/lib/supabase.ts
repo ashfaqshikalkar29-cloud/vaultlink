@@ -14,6 +14,11 @@ let cachedAdminClient: SupabaseClient | null = null;
 
 export function createSupabaseAdmin(): SupabaseClient | null {
   if (!isSupabaseConfigured()) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "Fatal configuration error: NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured in production."
+      );
+    }
     return null;
   }
 

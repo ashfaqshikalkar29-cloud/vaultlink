@@ -52,9 +52,6 @@ export function verifyAvighnaLinkWebhookSignature(
 ): { valid: boolean; reason?: string } {
   const secret = process.env.AVIGHNALINK_WEBHOOK_SECRET?.trim() || "";
   if (!secret) {
-    if (process.env.NODE_ENV !== "production" && isDevFallbackAllowed()) {
-      return { valid: true };
-    }
     return { valid: false, reason: "Webhook secret is not configured" };
   }
 

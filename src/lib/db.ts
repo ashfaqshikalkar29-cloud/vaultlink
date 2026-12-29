@@ -571,6 +571,30 @@ export async function updateVaultOrderStatus(params: {
 
       if (!existingOrder) return null;
 
+      // Never re-unlock EXPIRED, REJECTED, or FAILED orders
+      if (
+        existingOrder.status === "EXPIRED" ||
+        existingOrder.status === "REJECTED" ||
+        existingOrder.status === "FAILED"
+      ) {
+        return existingOrder as VaultOrderRecord;
+      }
+
+      if (existingOrder.status === "PAID") {
+        // Idempotent replay: do not increment sales again or overwrite an existing UTR
+        if (params.utr && !existingOrder.utr) {
+          const { data: updatedUtr, error: utrErr } = await supabase
+            .from("vault_orders")
+            .update({ utr: params.utr })
+            .eq("order_code", cleanCode)
+            .is("utr", null)
+            .select("*")
+            .maybeSingle();
+          if (!utrErr && updatedUtr) return updatedUtr as VaultOrderRecord;
+        }
+        return existingOrder as VaultOrderRecord;
+      }
+
       const { data: parentLink } = await supabase
         .from("vault_links")
         .select("target_url")
@@ -597,28 +621,26 @@ export async function updateVaultOrderStatus(params: {
         .from("vault_orders")
         .update(transitionPayload)
         .eq("order_code", cleanCode)
-        .neq("status", "PAID")
+        .eq("status", "PENDING")
         .select("*")
         .maybeSingle();
 
-      if (!transErr && transitioned) {
+      if (transErr) {
+        if (transErr.code === "23505") {
+          // Duplicate UTR constraint violation — refuse to mark paid
+          return existingOrder as VaultOrderRecord;
+        }
+        throw new Error(transErr.message);
+      }
+
+      if (transitioned) {
         await supabase.rpc("increment_vault_link_sales", {
           p_link_id: transitioned.link_id,
         });
         return transitioned as VaultOrderRecord;
       }
 
-      if (params.utr && !existingOrder.utr) {
-        const { data: updatedUtr } = await supabase
-          .from("vault_orders")
-          .update({ utr: params.utr })
-          .eq("order_code", cleanCode)
-          .select("*")
-          .maybeSingle();
-        if (updatedUtr) return updatedUtr as VaultOrderRecord;
-      }
-
-      return existingOrder as VaultOrderRecord;
+      return getVaultOrderByCode(cleanCode);
     }
 
     const updatePayload: Record<string, unknown> = {
@@ -662,13 +684,37 @@ export async function updateVaultOrderStatus(params: {
     return prevOrder;
   }
 
+  // Never re-unlock EXPIRED, REJECTED, or FAILED orders
+  if (
+    params.status === "PAID" &&
+    (prevOrder.status === "EXPIRED" ||
+      prevOrder.status === "REJECTED" ||
+      prevOrder.status === "FAILED")
+  ) {
+    return prevOrder;
+  }
+
+  // Enforce unique UTR across PAID orders in local store too
+  if (params.status === "PAID" && !wasPaid && params.utr) {
+    const cleanUtr = params.utr.trim();
+    const dupUtr = store.orders.some(
+      (o) =>
+        o.order_code.toUpperCase() !== cleanCode &&
+        o.status === "PAID" &&
+        o.utr === cleanUtr
+    );
+    if (dupUtr) {
+      return prevOrder;
+    }
+  }
+
   const linkIdx = store.links.findIndex((l) => l.id === prevOrder.link_id);
   const linkRecord = linkIdx >= 0 ? store.links[linkIdx] : null;
 
   store.orders[idx] = {
     ...prevOrder,
     status: params.status,
-    utr: params.utr !== undefined ? params.utr : prevOrder.utr,
+    utr: params.utr !== undefined ? (wasPaid && prevOrder.utr ? prevOrder.utr : params.utr) : prevOrder.utr,
     raw_upstream_status:
       params.rawUpstreamStatus !== undefined
         ? params.rawUpstreamStatus

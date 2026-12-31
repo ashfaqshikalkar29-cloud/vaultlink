@@ -1,0 +1,62 @@
+name: Live Security Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Verify Live Production Fail-Closed Guards
+    runs-on: ubuntu-latest
+    env:
+      VL_URL: https://vaultlink-pay.vercel.app
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+
+    steps:
+      - name: Probe VaultLink endpoints & anon RPC lockdown
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_status() {
+            local label="$1"
+            local expected_regex="$2"
+            local actual="$3"
+            echo "$label -> HTTP $actual (expected $expected_regex)"
+            if [[ ! "$actual" =~ $expected_regex ]]; then
+              echo "::error::$label returned HTTP $actual (expected $expected_regex)"
+              exit 1
+            fi
+          }
+
+          C1="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${VL_URL}/api/webhooks/avighnalink" \
+            -H 'Content-Type: application/json' \
+            -H 'x-avighna-signature: deadbeef' \
+            -d '{"event":"payment.captured","order_id":"ord_probe"}')"
+          check_status "POST /api/webhooks/avighnalink (bad sig)" "^401$" "$C1"
+
+          C2="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${VL_URL}/api/orders/VL-PROBE/simulate" \
+            -H 'Content-Type: application/json' \
+            -d '{}')"
+          check_status "POST /api/orders/VL-PROBE/simulate" "^403$" "$C2"
+
+          C3="$(curl -sS -o /tmp/vl_unlock_resp.txt -w '%{http_code}' "${VL_URL}/api/orders/VL-PROBE/unlock")"
+          check_status "GET /api/orders/VL-PROBE/unlock" "^404$" "$C3"
+          if grep -qi "target_url" /tmp/vl_unlock_resp.txt; then
+            echo "::error::Response unexpectedly contained target_url!"
+            exit 1
+          fi
+
+          if [ -z "${SUPABASE_PROJECT_REF:-}" ] || [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+            echo "::error::Missing SUPABASE_PROJECT_REF or SUPABASE_ANON_KEY secret."
+            exit 1
+          fi
+
+          C4="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "https://${SUPABASE_PROJECT_REF}.supabase.co/rest/v1/rpc/increment_vault_link_sales" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+            -H 'Content-Type: application/json' \
+            -d '{"p_link_id":"00000000-0000-0000-0000-000000000000"}')"
+          check_status "anon RPC increment_vault_link_sales" "^(401|403)$" "$C4"

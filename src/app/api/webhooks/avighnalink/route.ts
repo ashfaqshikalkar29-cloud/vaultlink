@@ -114,6 +114,37 @@ export async function POST(req: NextRequest) {
     mappedStatus?.status === "PAID";
 
   if (isPaidWebhook) {
+    if (
+      order.avighnalink_session_id &&
+      avighnaOrderId &&
+      order.avighnalink_session_id !== avighnaOrderId
+    ) {
+      return NextResponse.json(
+        {
+          error: "SessionMismatch",
+          message: "Webhook order_id does not match this VaultLink order session",
+        },
+        { status: 409 }
+      );
+    }
+
+    const rawAmount = inner.amount_paise ?? rawPayload.amount_paise;
+    if (rawAmount !== undefined && rawAmount !== null) {
+      const webhookAmountPaise = Number(rawAmount);
+      if (
+        !Number.isFinite(webhookAmountPaise) ||
+        webhookAmountPaise < order.total_paid_paise
+      ) {
+        return NextResponse.json(
+          {
+            error: "AmountMismatch",
+            message: "Webhook amount_paise is less than required order total",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     const updated = await updateVaultOrderStatus({
       orderCode: order.order_code,
       status: "PAID",

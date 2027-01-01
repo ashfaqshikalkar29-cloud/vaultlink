@@ -554,7 +554,7 @@ export function DashboardHubClient({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A1A1AA]">
                     <Flame className="h-4 w-4 text-[#10B981]" strokeWidth={1.5} />
-                    <span>AvighnaLink Gas Wallet</span>
+                    <span>AvighnaLink Gas / Verification Credits</span>
                   </span>
 
                   {wallet && (
@@ -1203,7 +1203,7 @@ export function DashboardHubClient({
             ) : (
               <form onSubmit={handleStartTopup} className="mt-5 space-y-4">
                 <div className="grid grid-cols-3 gap-2">
-                  {[50, 100, 250].map((preset) => {
+                  {[50, 100, 200].map((preset) => {
                     const active = Number(refillRupees) === preset;
                     return (
                       <button
